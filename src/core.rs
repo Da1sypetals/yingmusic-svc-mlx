@@ -1,0 +1,505 @@
+use crate::config::YingMusicSvcConfig;
+use crate::consts::{
+    DIT_EMBED_DIM, HOP_LENGTH, MAX_CONTEXT_SECONDS, OVERLAP_FRAME_LEN, REFERENCE_WARNING_SECONDS,
+    STYLE_DIM, SVC_FMIN, SVC_HOP_SIZE, SVC_N_FFT, SVC_NUM_MELS, SVC_WIN_SIZE,
+    WHISPER_OVERLAP_FRAMES, WHISPER_OVERLAP_SAMPLES, WHISPER_WINDOW_SAMPLES,
+};
+use crate::f0::FcpeEstimator;
+use crate::io::{load_audio_mono, resample_mono, write_float_wav};
+use crate::models::YingMusicModel;
+use crate::models::campplus::CampPlus;
+use crate::models::whisper::WhisperEncoder;
+use crate::signal::{
+    align_f0_frames, kaldi_fbank, mean_normalize_columns, mel_spectrogram, shift_f0_forced,
+    whisper_log_mel,
+};
+use anyhow::{Result, ensure};
+use indicatif::{ProgressBar, ProgressDrawTarget, ProgressStyle};
+use log::{info, warn};
+use mlx_rs::Array;
+use mlx_rs::Dtype;
+use mlx_rs::ops::indexing::IndexOp;
+use mlx_rs::ops::{concatenate_axis, zeros_dtype};
+use mlx_rs::random;
+use pc_nsf_hifigan::PcNsfHifigan;
+use pupu_vocoder::PupuVocoder;
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+pub struct YingMusicSvc {
+    config: YingMusicSvcConfig,
+    whisper: WhisperEncoder,
+    fcpe: FcpeEstimator,
+    campplus: CampPlus,
+    model: YingMusicModel,
+    pupu_vocoder: PupuVocoder,
+    pc_nsf_hifigan: PcNsfHifigan,
+}
+
+impl YingMusicSvc {
+    pub fn new(config_path: impl AsRef<Path>) -> Result<Self> {
+        let total_start = Instant::now();
+        let config_path = config_path.as_ref();
+        let config = time_stage("load config", || YingMusicSvcConfig::load(config_path))?;
+        let whisper = time_stage("load whisper", || {
+            WhisperEncoder::load(&config.checkpoints.whisper)
+        })?;
+        let fcpe = time_stage("load fcpe", || {
+            FcpeEstimator::load(&config.checkpoints.fcpe)
+        })?;
+        let campplus = time_stage("load campplus", || {
+            CampPlus::load(&config.checkpoints.campplus)
+        })?;
+        let model = time_stage("load yingmusic", || {
+            YingMusicModel::load(&config.checkpoints.yingmusic)
+        })?;
+        let pupu_vocoder = time_stage("load pupu vocoder", || {
+            PupuVocoder::load(&config.checkpoints.pupu_vocoder)
+        })?;
+        let pc_nsf_hifigan = time_stage("load pc-nsf-hifigan", || {
+            PcNsfHifigan::load(&config.checkpoints.pc_nsf_hifigan)
+        })?;
+        print_timing("load total", total_start.elapsed());
+
+        Ok(Self {
+            whisper,
+            fcpe,
+            campplus,
+            model,
+            pupu_vocoder,
+            pc_nsf_hifigan,
+            config,
+        })
+    }
+
+    pub fn infer(
+        &mut self,
+        source_audio: impl AsRef<Path>,
+        target_audio: impl AsRef<Path>,
+        diffusion_steps: usize,
+        pitch_shift: f32,
+        output_path: impl AsRef<Path>,
+    ) -> Result<()> {
+        ensure!(diffusion_steps > 0, "diffusion_steps must be positive");
+        let total_start = Instant::now();
+
+        let source_audio = time_stage("load source audio", || {
+            load_audio_mono(source_audio, self.config.audio.model_sample_rate)
+        })?;
+        let source_audio_16k = time_stage("resample source audio", || {
+            resample_mono(
+                &source_audio,
+                self.config.audio.model_sample_rate,
+                self.config.audio.feature_sample_rate,
+            )
+        })?;
+
+        let reference_audio = time_stage("load reference audio", || {
+            load_audio_mono(target_audio, self.config.audio.model_sample_rate)
+        })?;
+        warn_long_reference(&reference_audio, self.config.audio.model_sample_rate);
+        let reference_audio_16k = time_stage("resample reference audio", || {
+            resample_mono(
+                &reference_audio,
+                self.config.audio.model_sample_rate,
+                self.config.audio.feature_sample_rate,
+            )
+        })?;
+
+        let source_mel = time_stage("source mel", || {
+            let value = mel_spectrogram(
+                &source_audio,
+                SVC_N_FFT,
+                SVC_NUM_MELS,
+                self.config.audio.model_sample_rate as usize,
+                SVC_HOP_SIZE,
+                SVC_WIN_SIZE,
+                SVC_FMIN,
+                None,
+            )?;
+            value.eval()?;
+            Ok(value)
+        })?;
+        let prompt = time_stage("reference mel", || {
+            let value = mel_spectrogram(
+                &reference_audio,
+                SVC_N_FFT,
+                SVC_NUM_MELS,
+                self.config.audio.model_sample_rate as usize,
+                SVC_HOP_SIZE,
+                SVC_WIN_SIZE,
+                SVC_FMIN,
+                None,
+            )?;
+            value.eval()?;
+            Ok(value)
+        })?;
+
+        let reference_fbank = time_stage("reference fbank", || kaldi_fbank(&reference_audio_16k))?;
+        let normalized_reference_fbank = time_stage("normalize reference fbank", || {
+            mean_normalize_columns(&reference_fbank)
+        })?;
+        let style = time_stage("campplus style", || {
+            let value = self.campplus.forward_tensor(&normalized_reference_fbank)?;
+            value.eval()?;
+            Ok(value)
+        })?;
+        let source_content =
+            time_stage("source whisper", || self.whisper_content(&source_audio_16k))?;
+        let reference_content = time_stage("reference whisper", || {
+            self.whisper_content(&reference_audio_16k)
+        })?;
+        let source_f0 = time_stage("source fcpe", || self.fcpe.estimate(&source_audio_16k))?;
+        let reference_f0 = time_stage("reference fcpe", || {
+            self.fcpe.estimate(&reference_audio_16k)
+        })?;
+        let shifted_source_f0 = time_stage("shift source f0", || {
+            let value = shift_f0_forced(&source_f0, pitch_shift)?;
+            value.eval()?;
+            Ok(value)
+        })?;
+        let aligned_source_f0 = time_stage("align source f0", || {
+            let value = align_f0_frames(&shifted_source_f0, source_mel.dim(2))?;
+            value.eval()?;
+            Ok(value)
+        })?;
+
+        let (cond, style_cond) = time_stage("source length regulator", || {
+            let values = self.model.length_regulator.forward_tensor(
+                &source_content,
+                source_mel.dim(2),
+                &shifted_source_f0,
+                &style,
+            )?;
+            values.0.eval()?;
+            values.1.eval()?;
+            Ok(values)
+        })?;
+        let (prompt_condition, style_prompt) = time_stage("reference length regulator", || {
+            let values = self.model.length_regulator.forward_tensor(
+                &reference_content,
+                prompt.dim(2),
+                &reference_f0,
+                &style,
+            )?;
+            values.0.eval()?;
+            values.1.eval()?;
+            Ok(values)
+        })?;
+
+        let waveform = time_stage("diffusion and vocoder", || {
+            self.diffuse_and_vocode_chunks(
+                &prompt,
+                &cond,
+                &style_cond,
+                &prompt_condition,
+                &style_prompt,
+                &style,
+                &aligned_source_f0,
+                diffusion_steps,
+            )
+        })?;
+        time_stage("write output wav", || {
+            write_float_wav(output_path, &waveform, self.config.audio.model_sample_rate)
+        })?;
+        print_timing("inference total", total_start.elapsed());
+        Ok(())
+    }
+
+    fn whisper_content(&mut self, audio_16k: &[f32]) -> Result<Array> {
+        if audio_16k.len() <= WHISPER_WINDOW_SAMPLES {
+            return self.whisper_content_chunk(audio_16k);
+        }
+
+        let mut chunks = Vec::new();
+        let mut buffer = Vec::new();
+        let mut traversed_samples = 0usize;
+        while traversed_samples < audio_16k.len() {
+            let chunk = if buffer.is_empty() {
+                let end = (traversed_samples + WHISPER_WINDOW_SAMPLES).min(audio_16k.len());
+                audio_16k[traversed_samples..end].to_vec()
+            } else {
+                let end = (traversed_samples + WHISPER_WINDOW_SAMPLES - WHISPER_OVERLAP_SAMPLES)
+                    .min(audio_16k.len());
+                let mut chunk = Vec::with_capacity(buffer.len() + end - traversed_samples);
+                chunk.extend_from_slice(&buffer);
+                chunk.extend_from_slice(&audio_16k[traversed_samples..end]);
+                chunk
+            };
+
+            let content = self.whisper_content_chunk(&chunk)?;
+            let content = if traversed_samples == 0 {
+                content
+            } else {
+                content.index((.., WHISPER_OVERLAP_FRAMES.., ..))
+            };
+            chunks.push(content);
+
+            let buffer_start = chunk.len().saturating_sub(WHISPER_OVERLAP_SAMPLES);
+            buffer = chunk[buffer_start..].to_vec();
+            traversed_samples += if traversed_samples == 0 {
+                WHISPER_WINDOW_SAMPLES
+            } else {
+                chunk.len() - WHISPER_OVERLAP_SAMPLES
+            };
+        }
+
+        let refs = chunks.iter().collect::<Vec<_>>();
+        let content = concatenate_axis(&refs, 1)?;
+        content.eval()?;
+        Ok(content)
+    }
+
+    fn whisper_content_chunk(&mut self, audio_16k: &[f32]) -> Result<Array> {
+        let mel = whisper_log_mel(audio_16k)?;
+        let mel = mel.as_dtype(Dtype::Float16)?;
+        let content = self.whisper.forward_tensor(&mel, audio_16k.len() as i32)?;
+        content.as_dtype(Dtype::Float32).map_err(Into::into)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn diffuse_and_vocode_chunks(
+        &mut self,
+        prompt: &Array,
+        cond: &Array,
+        style_cond: &Array,
+        prompt_condition: &Array,
+        style_prompt: &Array,
+        style: &Array,
+        aligned_source_f0: &Array,
+        diffusion_steps: usize,
+    ) -> Result<Vec<f32>> {
+        let max_context_window =
+            self.config.audio.model_sample_rate as usize / HOP_LENGTH * MAX_CONTEXT_SECONDS;
+        let source_frames = cond.dim(1) as usize;
+        let prompt_len = prompt.dim(2) as usize;
+        let max_source_window = if max_context_window > prompt_len + OVERLAP_FRAME_LEN {
+            max_context_window - prompt_len
+        } else {
+            source_frames
+        };
+        let overlap_wave_len = OVERLAP_FRAME_LEN * HOP_LENGTH;
+
+        let mut processed_frames = 0usize;
+        let mut generated = Vec::new();
+        let mut previous_overlap = Vec::new();
+        let mut chunk_index = 0usize;
+        let total_chunks =
+            count_diffusion_chunks(source_frames, max_source_window, OVERLAP_FRAME_LEN);
+        let progress = ProgressBar::new((total_chunks * diffusion_steps) as u64);
+        progress.set_draw_target(ProgressDrawTarget::stderr_with_hz(10));
+        progress.set_style(
+            ProgressStyle::with_template(
+                "{spinner:.green} diffusion [{elapsed_precise}] [{bar:40.cyan/blue}] {pos}/{len} steps eta {eta} chunk {msg}",
+            )
+            .expect("valid diffusion progress template")
+            .progress_chars("=>-"),
+        );
+
+        while processed_frames < source_frames {
+            let end = (processed_frames + max_source_window).min(source_frames);
+            let is_last_chunk = end >= source_frames;
+            let chunk_cond = cond.index((.., processed_frames as i32..end as i32, ..));
+            let cat_condition = concatenate_axis(&[prompt_condition.clone(), chunk_cond], 1)?;
+            let chunk_style_cond = style_cond.index((.., processed_frames as i32..end as i32, ..));
+            let cat_style_cond = concatenate_axis(&[style_prompt.clone(), chunk_style_cond], 1)?;
+            let chunk_f0 = aligned_source_f0.index((.., processed_frames as i32..end as i32));
+
+            let (chunk_mel_frames, chunk_wave) = self.diffuse_and_vocode_chunk(
+                prompt,
+                &cat_condition,
+                &cat_style_cond,
+                style,
+                &chunk_f0,
+                diffusion_steps,
+                chunk_index,
+                total_chunks,
+                &progress,
+            )?;
+            if processed_frames == 0 {
+                if is_last_chunk {
+                    generated.extend_from_slice(&chunk_wave);
+                    break;
+                }
+                ensure!(
+                    chunk_wave.len() > overlap_wave_len,
+                    "generated chunk is shorter than overlap"
+                );
+                let keep = chunk_wave.len() - overlap_wave_len;
+                generated.extend_from_slice(&chunk_wave[..keep]);
+                previous_overlap = chunk_wave[keep..].to_vec();
+            } else if is_last_chunk {
+                generated.extend(crossfade(&previous_overlap, &chunk_wave, overlap_wave_len)?);
+                break;
+            } else {
+                ensure!(
+                    chunk_wave.len() > overlap_wave_len,
+                    "generated chunk is shorter than overlap"
+                );
+                let keep = chunk_wave.len() - overlap_wave_len;
+                generated.extend(crossfade(
+                    &previous_overlap,
+                    &chunk_wave[..keep],
+                    overlap_wave_len,
+                )?);
+                previous_overlap = chunk_wave[keep..].to_vec();
+            }
+
+            processed_frames += chunk_mel_frames - OVERLAP_FRAME_LEN;
+            chunk_index += 1;
+        }
+        progress.finish_with_message("done");
+
+        Ok(generated)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn diffuse_and_vocode_chunk(
+        &mut self,
+        prompt: &Array,
+        cat_condition: &Array,
+        cat_style_cond: &Array,
+        style: &Array,
+        f0: &Array,
+        diffusion_steps: usize,
+        chunk_index: usize,
+        total_chunks: usize,
+        progress: &ProgressBar,
+    ) -> Result<(usize, Vec<f32>)> {
+        let chunk_start = Instant::now();
+        progress.set_message(format!("{}/{}", chunk_index + 1, total_chunks));
+        let prompt_len = prompt.dim(2);
+        let total_len = cat_condition.dim(1);
+        let target_len = total_len - prompt_len;
+
+        let prompt = prompt.as_dtype(Dtype::Float16)?;
+        let cat_condition = cat_condition.as_dtype(Dtype::Float16)?;
+        let cat_style_cond = cat_style_cond.as_dtype(Dtype::Float16)?;
+        let style = style.as_dtype(Dtype::Float16)?;
+
+        let zero_mu = zeros_dtype(&[1, total_len, DIT_EMBED_DIM], Dtype::Float16)?;
+        let zero_style = zeros_dtype(&[1, STYLE_DIM], Dtype::Float16)?;
+        let zero_style_r = zeros_dtype(&[1, total_len, STYLE_DIM], Dtype::Float16)?;
+        let stacked_mu = concatenate_axis(&[cat_condition.clone(), zero_mu], 0)?;
+        let stacked_style = concatenate_axis(&[style.clone(), zero_style], 0)?;
+        let stacked_style_r = concatenate_axis(&[cat_style_cond.clone(), zero_style_r], 0)?;
+
+        let zero_prompt_mel = zeros_dtype(&[1, SVC_NUM_MELS as i32, prompt_len], Dtype::Float16)?;
+        let zero_target_mel = zeros_dtype(&[1, SVC_NUM_MELS as i32, target_len], Dtype::Float16)?;
+        let prompt_x = concatenate_axis(&[prompt.clone(), zero_target_mel], 2)?;
+        let target_noise =
+            random::normal::<f32>(&[1, SVC_NUM_MELS as i32, target_len], None, None, None)?
+                .as_dtype(Dtype::Float16)?;
+        let mut x = concatenate_axis(&[zero_prompt_mel.clone(), target_noise], 2)?;
+
+        for step in 0..diffusion_steps {
+            let t_value = step as f32 / diffusion_steps as f32;
+            let t = Array::full::<f32>(&[2], Array::from_f32(t_value))?.as_dtype(Dtype::Float16)?;
+            let dphi = self.model.dit.forward_tensor(
+                &x,
+                &prompt_x,
+                &t,
+                &stacked_style,
+                &stacked_mu,
+                &stacked_style_r,
+                total_len,
+                self.config.diffusion.cfg_rate,
+            )?;
+            let step_scale =
+                Array::from_f32(1.0 / diffusion_steps as f32).as_dtype(Dtype::Float16)?;
+            x = x.add(&dphi.multiply(&step_scale)?)?;
+            x = concatenate_axis(
+                &[zero_prompt_mel.clone(), x.index((.., .., prompt_len..))],
+                2,
+            )?;
+            x.eval()?;
+            progress.inc(1);
+        }
+
+        let vc_target = x.index((.., .., prompt_len..)).as_dtype(Dtype::Float32)?;
+        let spec_a = vc_target.transpose_axes(&[0, 2, 1])?;
+        let intermediate = self
+            .pupu_vocoder
+            .infer_mel(&spec_a, target_len as usize * HOP_LENGTH)?;
+        let intermediate = intermediate.reshape(&[1, target_len * HOP_LENGTH as i32])?;
+        let waveform = self.pc_nsf_hifigan.infer(&intermediate, f0)?;
+        let waveform = waveform.as_slice::<f32>().to_vec();
+        info!(
+            "diffusion chunk {}/{}          {}",
+            chunk_index + 1,
+            total_chunks,
+            format_duration(chunk_start.elapsed())
+        );
+        Ok((target_len as usize, waveform))
+    }
+}
+
+fn time_stage<T>(name: &str, f: impl FnOnce() -> Result<T>) -> Result<T> {
+    let start = Instant::now();
+    let value = f()?;
+    print_timing(name, start.elapsed());
+    Ok(value)
+}
+
+fn print_timing(name: &str, duration: Duration) {
+    info!("{name:<32} {}", format_duration(duration));
+}
+
+fn warn_long_reference(samples: &[f32], sample_rate: u32) {
+    let warning_samples = sample_rate as usize * REFERENCE_WARNING_SECONDS;
+    if samples.len() > warning_samples {
+        let seconds = samples.len() as f64 / sample_rate as f64;
+        warn!("reference audio is {seconds:.2}s, longer than {REFERENCE_WARNING_SECONDS}s");
+    }
+}
+
+fn format_duration(duration: Duration) -> String {
+    format!("{:.3}s", duration.as_secs_f64())
+}
+
+fn count_diffusion_chunks(source_frames: usize, max_source_window: usize, overlap: usize) -> usize {
+    let mut processed_frames = 0usize;
+    let mut chunks = 0usize;
+    while processed_frames < source_frames {
+        let end = (processed_frames + max_source_window).min(source_frames);
+        let target_len = end - processed_frames;
+        chunks += 1;
+        if end >= source_frames {
+            break;
+        }
+        processed_frames += target_len - overlap;
+    }
+    chunks
+}
+
+fn crossfade(previous: &[f32], current: &[f32], overlap: usize) -> Result<Vec<f32>> {
+    ensure!(
+        previous.len() == overlap,
+        "previous overlap length mismatch"
+    );
+    if current.len() < overlap {
+        let mut output = Vec::with_capacity(current.len());
+        for idx in 0..current.len() {
+            let fade_out = (std::f32::consts::FRAC_PI_2 * idx as f32 / overlap as f32)
+                .cos()
+                .powi(2);
+            let fade_in = (std::f32::consts::FRAC_PI_2 * (1.0 - idx as f32 / overlap as f32))
+                .cos()
+                .powi(2);
+            output.push(current[idx] * fade_in + previous[idx] * fade_out);
+        }
+        return Ok(output);
+    }
+
+    let mut output = current.to_vec();
+    for idx in 0..overlap {
+        let fade_out = (std::f32::consts::FRAC_PI_2 * idx as f32 / overlap as f32)
+            .cos()
+            .powi(2);
+        let fade_in = (std::f32::consts::FRAC_PI_2 * (1.0 - idx as f32 / overlap as f32))
+            .cos()
+            .powi(2);
+        output[idx] = current[idx] * fade_in + previous[idx] * fade_out;
+    }
+    Ok(output)
+}

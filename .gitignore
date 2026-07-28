@@ -1,0 +1,82 @@
+checkpoints/
+/audio
+/target/
+# /so-vits-svc
+/intermediate
+
+# ==============================================================================
+# NESTED REPOS (tracked independently; never as gitlinks)
+# ==============================================================================
+bilidown/
+mss/
+r3r/
+smule-renaissance/
+third_party/Flow2GAN/
+third_party/Music-Source-Separation-Training/
+third_party/flowdec/
+
+# ==============================================================================
+# DATASETS & ARTIFACTS (Never commit heavy files)
+# ==============================================================================
+data/
+datasets/
+inputs/
+outputs/
+predictions/
+*.csv
+*.jsonl
+*.parquet
+*.h5
+
+# ==============================================================================
+# MODEL CHECKPOINTS & WEIGHTS (Use Git LFS, Hugging Face, or S3 instead)
+# ==============================================================================
+models/
+checkpoints/
+weights/
+*.pt
+*.pth
+*.ckpt
+*.onnx
+*.pb
+*.tflite
+*.pkl
+*.joblib
+
+# ==============================================================================
+# EXPERIMENT TRACKING & LOGS
+# ==============================================================================
+logs/
+lightning_logs/
+wandb/
+.tensorboard/
+mlruns/
+catboost_info/
+
+# ==============================================================================
+# PYTHON ENVIRONMENT & CACHE
+# ==============================================================================
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+.env
+build/
+dist/
+*.egg-info/
+
+# ==============================================================================
+# JUPYTER NOTEBOOKS
+# ==============================================================================
+.ipynb_checkpoints
+*/.ipynb_checkpoints/*
+
+# ==============================================================================
+# IDE & OS SPECIFIC
+# ==============================================================================
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
