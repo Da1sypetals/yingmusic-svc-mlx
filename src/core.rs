@@ -1,8 +1,8 @@
-use crate::config::YingMusicSvcConfig;
 use crate::consts::{
-    DIT_EMBED_DIM, HOP_LENGTH, MAX_CONTEXT_SECONDS, OVERLAP_FRAME_LEN, REFERENCE_WARNING_SECONDS,
-    STYLE_DIM, SVC_FMIN, SVC_HOP_SIZE, SVC_N_FFT, SVC_NUM_MELS, SVC_WIN_SIZE,
-    WHISPER_OVERLAP_FRAMES, WHISPER_OVERLAP_SAMPLES, WHISPER_WINDOW_SAMPLES,
+    DIT_EMBED_DIM, FEATURE_SAMPLE_RATE, HOP_LENGTH, MAX_CONTEXT_SECONDS, MODEL_SAMPLE_RATE,
+    OVERLAP_FRAME_LEN, REFERENCE_WARNING_SECONDS, STYLE_DIM, SVC_FMIN, SVC_HOP_SIZE, SVC_N_FFT,
+    SVC_NUM_MELS, SVC_WIN_SIZE, WHISPER_OVERLAP_FRAMES, WHISPER_OVERLAP_SAMPLES,
+    WHISPER_WINDOW_SAMPLES,
 };
 use crate::f0::FcpeEstimator;
 use crate::io::{load_audio_mono, resample_mono, write_float_wav};
@@ -14,7 +14,6 @@ use crate::signal::{
     whisper_log_mel,
 };
 use anyhow::{Result, ensure};
-use indicatif::{ProgressBar, ProgressDrawTarget, ProgressStyle};
 use log::{info, warn};
 use mlx_rs::Array;
 use mlx_rs::Dtype;
@@ -23,11 +22,30 @@ use mlx_rs::ops::{concatenate_axis, zeros_dtype};
 use mlx_rs::random;
 use pc_nsf_hifigan::PcNsfHifigan;
 use pupu_vocoder::PupuVocoder;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+pub struct YingMusicSvcPaths {
+    pub whisper: PathBuf,
+    pub fcpe: PathBuf,
+    pub campplus: PathBuf,
+    pub yingmusic: PathBuf,
+    pub pupu_vocoder: PathBuf,
+    pub pc_nsf_hifigan: PathBuf,
+}
+
+pub struct InferParams {
+    pub diffusion_steps: usize,
+    pub pitch_shift: f32,
+    pub cfg_rate: f32,
+}
+
+pub enum Progress {
+    Stage(&'static str),
+    Diffusion { done: usize, total: usize },
+}
+
 pub struct YingMusicSvc {
-    config: YingMusicSvcConfig,
     whisper: WhisperEncoder,
     fcpe: FcpeEstimator,
     campplus: CampPlus,
@@ -37,27 +55,17 @@ pub struct YingMusicSvc {
 }
 
 impl YingMusicSvc {
-    pub fn new(config_path: impl AsRef<Path>) -> Result<Self> {
+    pub fn new(paths: &YingMusicSvcPaths) -> Result<Self> {
         let total_start = Instant::now();
-        let config_path = config_path.as_ref();
-        let config = time_stage("load config", || YingMusicSvcConfig::load(config_path))?;
-        let whisper = time_stage("load whisper", || {
-            WhisperEncoder::load(&config.checkpoints.whisper)
-        })?;
-        let fcpe = time_stage("load fcpe", || {
-            FcpeEstimator::load(&config.checkpoints.fcpe)
-        })?;
-        let campplus = time_stage("load campplus", || {
-            CampPlus::load(&config.checkpoints.campplus)
-        })?;
-        let model = time_stage("load yingmusic", || {
-            YingMusicModel::load(&config.checkpoints.yingmusic)
-        })?;
+        let whisper = time_stage("load whisper", || WhisperEncoder::load(&paths.whisper))?;
+        let fcpe = time_stage("load fcpe", || FcpeEstimator::load(&paths.fcpe))?;
+        let campplus = time_stage("load campplus", || CampPlus::load(&paths.campplus))?;
+        let model = time_stage("load yingmusic", || YingMusicModel::load(&paths.yingmusic))?;
         let pupu_vocoder = time_stage("load pupu vocoder", || {
-            PupuVocoder::load(&config.checkpoints.pupu_vocoder)
+            PupuVocoder::load(&paths.pupu_vocoder)
         })?;
         let pc_nsf_hifigan = time_stage("load pc-nsf-hifigan", || {
-            PcNsfHifigan::load(&config.checkpoints.pc_nsf_hifigan)
+            PcNsfHifigan::load(&paths.pc_nsf_hifigan)
         })?;
         print_timing("load total", total_start.elapsed());
 
@@ -68,50 +76,50 @@ impl YingMusicSvc {
             model,
             pupu_vocoder,
             pc_nsf_hifigan,
-            config,
         })
     }
 
-    pub fn infer(
+    pub fn infer<F: FnMut(Progress)>(
         &mut self,
         source_audio: impl AsRef<Path>,
         target_audio: impl AsRef<Path>,
-        diffusion_steps: usize,
-        pitch_shift: f32,
+        params: &InferParams,
         output_path: impl AsRef<Path>,
+        mut progress: Option<&mut F>,
     ) -> Result<()> {
-        ensure!(diffusion_steps > 0, "diffusion_steps must be positive");
+        ensure!(params.diffusion_steps > 0, "diffusion_steps must be positive");
         let total_start = Instant::now();
+        macro_rules! stage {
+            ($name:expr) => {
+                if let Some(cb) = progress.as_mut() {
+                    cb(Progress::Stage($name));
+                }
+            };
+        }
 
+        stage!("load audio");
         let source_audio = time_stage("load source audio", || {
-            load_audio_mono(source_audio, self.config.audio.model_sample_rate)
+            load_audio_mono(source_audio, MODEL_SAMPLE_RATE)
         })?;
         let source_audio_16k = time_stage("resample source audio", || {
-            resample_mono(
-                &source_audio,
-                self.config.audio.model_sample_rate,
-                self.config.audio.feature_sample_rate,
-            )
+            resample_mono(&source_audio, MODEL_SAMPLE_RATE, FEATURE_SAMPLE_RATE)
         })?;
 
         let reference_audio = time_stage("load reference audio", || {
-            load_audio_mono(target_audio, self.config.audio.model_sample_rate)
+            load_audio_mono(target_audio, MODEL_SAMPLE_RATE)
         })?;
-        warn_long_reference(&reference_audio, self.config.audio.model_sample_rate);
+        warn_long_reference(&reference_audio, MODEL_SAMPLE_RATE);
         let reference_audio_16k = time_stage("resample reference audio", || {
-            resample_mono(
-                &reference_audio,
-                self.config.audio.model_sample_rate,
-                self.config.audio.feature_sample_rate,
-            )
+            resample_mono(&reference_audio, MODEL_SAMPLE_RATE, FEATURE_SAMPLE_RATE)
         })?;
 
+        stage!("extract features");
         let source_mel = time_stage("source mel", || {
             let value = mel_spectrogram(
                 &source_audio,
                 SVC_N_FFT,
                 SVC_NUM_MELS,
-                self.config.audio.model_sample_rate as usize,
+                MODEL_SAMPLE_RATE as usize,
                 SVC_HOP_SIZE,
                 SVC_WIN_SIZE,
                 SVC_FMIN,
@@ -125,7 +133,7 @@ impl YingMusicSvc {
                 &reference_audio,
                 SVC_N_FFT,
                 SVC_NUM_MELS,
-                self.config.audio.model_sample_rate as usize,
+                MODEL_SAMPLE_RATE as usize,
                 SVC_HOP_SIZE,
                 SVC_WIN_SIZE,
                 SVC_FMIN,
@@ -135,6 +143,7 @@ impl YingMusicSvc {
             Ok(value)
         })?;
 
+        stage!("encode content");
         let reference_fbank = time_stage("reference fbank", || kaldi_fbank(&reference_audio_16k))?;
         let normalized_reference_fbank = time_stage("normalize reference fbank", || {
             mean_normalize_columns(&reference_fbank)
@@ -154,7 +163,7 @@ impl YingMusicSvc {
             self.fcpe.estimate(&reference_audio_16k)
         })?;
         let shifted_source_f0 = time_stage("shift source f0", || {
-            let value = shift_f0_forced(&source_f0, pitch_shift)?;
+            let value = shift_f0_forced(&source_f0, params.pitch_shift)?;
             value.eval()?;
             Ok(value)
         })?;
@@ -187,6 +196,7 @@ impl YingMusicSvc {
             Ok(values)
         })?;
 
+        stage!("diffusion");
         let waveform = time_stage("diffusion and vocoder", || {
             self.diffuse_and_vocode_chunks(
                 &prompt,
@@ -196,11 +206,13 @@ impl YingMusicSvc {
                 &style_prompt,
                 &style,
                 &aligned_source_f0,
-                diffusion_steps,
+                params,
+                progress.as_deref_mut(),
             )
         })?;
+        stage!("write output");
         time_stage("write output wav", || {
-            write_float_wav(output_path, &waveform, self.config.audio.model_sample_rate)
+            write_float_wav(output_path, &waveform, MODEL_SAMPLE_RATE)
         })?;
         print_timing("inference total", total_start.elapsed());
         Ok(())
@@ -258,7 +270,7 @@ impl YingMusicSvc {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn diffuse_and_vocode_chunks(
+    fn diffuse_and_vocode_chunks<F: FnMut(Progress)>(
         &mut self,
         prompt: &Array,
         cond: &Array,
@@ -267,10 +279,11 @@ impl YingMusicSvc {
         style_prompt: &Array,
         style: &Array,
         aligned_source_f0: &Array,
-        diffusion_steps: usize,
+        params: &InferParams,
+        mut progress: Option<&mut F>,
     ) -> Result<Vec<f32>> {
         let max_context_window =
-            self.config.audio.model_sample_rate as usize / HOP_LENGTH * MAX_CONTEXT_SECONDS;
+            MODEL_SAMPLE_RATE as usize / HOP_LENGTH * MAX_CONTEXT_SECONDS;
         let source_frames = cond.dim(1) as usize;
         let prompt_len = prompt.dim(2) as usize;
         let max_source_window = if max_context_window > prompt_len + OVERLAP_FRAME_LEN {
@@ -286,15 +299,8 @@ impl YingMusicSvc {
         let mut chunk_index = 0usize;
         let total_chunks =
             count_diffusion_chunks(source_frames, max_source_window, OVERLAP_FRAME_LEN);
-        let progress = ProgressBar::new((total_chunks * diffusion_steps) as u64);
-        progress.set_draw_target(ProgressDrawTarget::stderr_with_hz(10));
-        progress.set_style(
-            ProgressStyle::with_template(
-                "{spinner:.green} diffusion [{elapsed_precise}] [{bar:40.cyan/blue}] {pos}/{len} steps eta {eta} chunk {msg}",
-            )
-            .expect("valid diffusion progress template")
-            .progress_chars("=>-"),
-        );
+        let total_steps = total_chunks * params.diffusion_steps;
+        let mut done_steps = 0usize;
 
         while processed_frames < source_frames {
             let end = (processed_frames + max_source_window).min(source_frames);
@@ -311,10 +317,18 @@ impl YingMusicSvc {
                 &cat_style_cond,
                 style,
                 &chunk_f0,
-                diffusion_steps,
+                params,
                 chunk_index,
                 total_chunks,
-                &progress,
+                &mut || {
+                    done_steps += 1;
+                    if let Some(cb) = progress.as_mut() {
+                        cb(Progress::Diffusion {
+                            done: done_steps,
+                            total: total_steps,
+                        });
+                    }
+                },
             )?;
             if processed_frames == 0 {
                 if is_last_chunk {
@@ -348,7 +362,6 @@ impl YingMusicSvc {
             processed_frames += chunk_mel_frames - OVERLAP_FRAME_LEN;
             chunk_index += 1;
         }
-        progress.finish_with_message("done");
 
         Ok(generated)
     }
@@ -361,13 +374,12 @@ impl YingMusicSvc {
         cat_style_cond: &Array,
         style: &Array,
         f0: &Array,
-        diffusion_steps: usize,
+        params: &InferParams,
         chunk_index: usize,
         total_chunks: usize,
-        progress: &ProgressBar,
+        on_step: &mut dyn FnMut(),
     ) -> Result<(usize, Vec<f32>)> {
         let chunk_start = Instant::now();
-        progress.set_message(format!("{}/{}", chunk_index + 1, total_chunks));
         let prompt_len = prompt.dim(2);
         let total_len = cat_condition.dim(1);
         let target_len = total_len - prompt_len;
@@ -392,8 +404,8 @@ impl YingMusicSvc {
                 .as_dtype(Dtype::Float16)?;
         let mut x = concatenate_axis(&[zero_prompt_mel.clone(), target_noise], 2)?;
 
-        for step in 0..diffusion_steps {
-            let t_value = step as f32 / diffusion_steps as f32;
+        for step in 0..params.diffusion_steps {
+            let t_value = step as f32 / params.diffusion_steps as f32;
             let t = Array::full::<f32>(&[2], Array::from_f32(t_value))?.as_dtype(Dtype::Float16)?;
             let dphi = self.model.dit.forward_tensor(
                 &x,
@@ -403,17 +415,17 @@ impl YingMusicSvc {
                 &stacked_mu,
                 &stacked_style_r,
                 total_len,
-                self.config.diffusion.cfg_rate,
+                params.cfg_rate,
             )?;
             let step_scale =
-                Array::from_f32(1.0 / diffusion_steps as f32).as_dtype(Dtype::Float16)?;
+                Array::from_f32(1.0 / params.diffusion_steps as f32).as_dtype(Dtype::Float16)?;
             x = x.add(&dphi.multiply(&step_scale)?)?;
             x = concatenate_axis(
                 &[zero_prompt_mel.clone(), x.index((.., .., prompt_len..))],
                 2,
             )?;
             x.eval()?;
-            progress.inc(1);
+            on_step();
         }
 
         let vc_target = x.index((.., .., prompt_len..)).as_dtype(Dtype::Float32)?;
