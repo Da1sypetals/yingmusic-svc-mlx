@@ -19,8 +19,12 @@ struct Args {
     diffusion_steps: usize,
     #[arg(long, default_value_t = 14.0)]
     pitch_shift: f32,
-    #[arg(long, default_value_t = 0.7)]
+    #[arg(long, default_value_t = 0.9)]
     cfg_rate: f32,
+    #[arg(long, default_value_t = -2.0)]
+    input_gain_db: f32,
+    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+    resynth_with_explicit_f0: bool,
 }
 
 fn main() -> Result<()> {
@@ -33,19 +37,26 @@ fn main() -> Result<()> {
         fcpe: args.checkpoints.join("fcpe.safetensors"),
         campplus: args.checkpoints.join("campplus.safetensors"),
         yingmusic: args.checkpoints.join("yingmusic_step_000640.safetensors"),
-        pupu_vocoder: args.checkpoints.join("vocoders/pupu-vocoder-large.safetensors"),
+        pupu_vocoder: args
+            .checkpoints
+            .join("vocoders/pupu-vocoder-large.safetensors"),
         pc_nsf_hifigan: args.checkpoints.join("vocoders/pc-nsf-hifigan.safetensors"),
     };
     let params = InferParams {
         diffusion_steps: args.diffusion_steps,
         pitch_shift: args.pitch_shift,
         cfg_rate: args.cfg_rate,
+        input_gain_db: args.input_gain_db,
+        resynth_with_explicit_f0: args.resynth_with_explicit_f0,
     };
 
     let mut svc = YingMusicSvc::new(&paths)?;
     for timbre_name in ["guan", "opencpop", "xiaoke"] {
         let reference = args.timbre_dir.join(format!("{timbre_name}.wav"));
         let output = output_path(&args.output_dir, &args.source, timbre_name);
+        let re_f0_output = args
+            .resynth_with_explicit_f0
+            .then(|| re_f0_output_path(&output));
         let bar = make_progress_bar();
         let mut last_stage = String::new();
         svc.infer(
@@ -53,6 +64,7 @@ fn main() -> Result<()> {
             reference,
             &params,
             &output,
+            re_f0_output.as_deref(),
             Some(&mut |event| match event {
                 Progress::Stage(name) => {
                     last_stage = name.to_string();
@@ -66,6 +78,9 @@ fn main() -> Result<()> {
         )?;
         bar.finish_and_clear();
         println!("wrote {}", output.display());
+        if let Some(output) = re_f0_output {
+            println!("wrote {}", output.display());
+        }
     }
     Ok(())
 }
@@ -89,4 +104,12 @@ fn output_path(output_dir: &Path, source: &Path, timbre_name: &str) -> PathBuf {
         .expect("source audio path must have a file stem")
         .to_string_lossy();
     output_dir.join(format!("{source_name}_to_{timbre_name}.wav"))
+}
+
+fn re_f0_output_path(output: &Path) -> PathBuf {
+    let stem = output
+        .file_stem()
+        .expect("output path must have a file stem")
+        .to_string_lossy();
+    output.with_file_name(format!("{stem}_re_f0.wav"))
 }

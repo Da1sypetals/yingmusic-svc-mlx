@@ -38,6 +38,8 @@ pub struct InferParams {
     pub diffusion_steps: usize,
     pub pitch_shift: f32,
     pub cfg_rate: f32,
+    pub input_gain_db: f32,
+    pub resynth_with_explicit_f0: bool,
 }
 
 pub enum Progress {
@@ -85,9 +87,25 @@ impl YingMusicSvc {
         target_audio: impl AsRef<Path>,
         params: &InferParams,
         output_path: impl AsRef<Path>,
+        re_f0_output_path: Option<&Path>,
         mut progress: Option<&mut F>,
     ) -> Result<()> {
-        ensure!(params.diffusion_steps > 0, "diffusion_steps must be positive");
+        ensure!(
+            params.diffusion_steps > 0,
+            "diffusion_steps must be positive"
+        );
+        ensure!(
+            params.input_gain_db.is_finite() && (-12.0..=3.0).contains(&params.input_gain_db),
+            "input_gain_db must be within -12 dB and +3 dB"
+        );
+        ensure!(
+            (params.input_gain_db * 2.0).fract() == 0.0,
+            "input_gain_db must use 0.5 dB steps"
+        );
+        ensure!(
+            params.resynth_with_explicit_f0 == re_f0_output_path.is_some(),
+            "re_f0 output path must match resynth_with_explicit_f0"
+        );
         let total_start = Instant::now();
         macro_rules! stage {
             ($name:expr) => {
@@ -98,8 +116,12 @@ impl YingMusicSvc {
         }
 
         stage!("load audio");
-        let source_audio = time_stage("load source audio", || {
+        let mut source_audio = time_stage("load source audio", || {
             load_audio_mono(source_audio, MODEL_SAMPLE_RATE)
+        })?;
+        time_stage("apply input gain", || {
+            apply_gain_db(&mut source_audio, params.input_gain_db);
+            Ok(())
         })?;
         let source_audio_16k = time_stage("resample source audio", || {
             resample_mono(&source_audio, MODEL_SAMPLE_RATE, FEATURE_SAMPLE_RATE)
@@ -197,7 +219,7 @@ impl YingMusicSvc {
         })?;
 
         stage!("diffusion");
-        let waveform = time_stage("diffusion and vocoder", || {
+        let waveforms = time_stage("diffusion and vocoder", || {
             self.diffuse_and_vocode_chunks(
                 &prompt,
                 &cond,
@@ -211,9 +233,15 @@ impl YingMusicSvc {
             )
         })?;
         stage!("write output");
-        time_stage("write output wav", || {
-            write_float_wav(output_path, &waveform, MODEL_SAMPLE_RATE)
+        time_stage("write pupu output wav", || {
+            write_float_wav(output_path, &waveforms.pupu, MODEL_SAMPLE_RATE)
         })?;
+        if let (Some(output_path), Some(waveform)) = (re_f0_output_path, waveforms.re_f0.as_deref())
+        {
+            time_stage("write re-f0 output wav", || {
+                write_float_wav(output_path, waveform, MODEL_SAMPLE_RATE)
+            })?;
+        }
         print_timing("inference total", total_start.elapsed());
         Ok(())
     }
@@ -281,9 +309,8 @@ impl YingMusicSvc {
         aligned_source_f0: &Array,
         params: &InferParams,
         mut progress: Option<&mut F>,
-    ) -> Result<Vec<f32>> {
-        let max_context_window =
-            MODEL_SAMPLE_RATE as usize / HOP_LENGTH * MAX_CONTEXT_SECONDS;
+    ) -> Result<VocoderWaveforms> {
+        let max_context_window = MODEL_SAMPLE_RATE as usize / HOP_LENGTH * MAX_CONTEXT_SECONDS;
         let source_frames = cond.dim(1) as usize;
         let prompt_len = prompt.dim(2) as usize;
         let max_source_window = if max_context_window > prompt_len + OVERLAP_FRAME_LEN {
@@ -294,8 +321,10 @@ impl YingMusicSvc {
         let overlap_wave_len = OVERLAP_FRAME_LEN * HOP_LENGTH;
 
         let mut processed_frames = 0usize;
-        let mut generated = Vec::new();
-        let mut previous_overlap = Vec::new();
+        let mut generated_pupu = Vec::new();
+        let mut previous_pupu_overlap = Vec::new();
+        let mut generated_re_f0 = params.resynth_with_explicit_f0.then(Vec::new);
+        let mut previous_re_f0_overlap = params.resynth_with_explicit_f0.then(Vec::new);
         let mut chunk_index = 0usize;
         let total_chunks =
             count_diffusion_chunks(source_frames, max_source_window, OVERLAP_FRAME_LEN);
@@ -311,7 +340,7 @@ impl YingMusicSvc {
             let cat_style_cond = concatenate_axis(&[style_prompt.clone(), chunk_style_cond], 1)?;
             let chunk_f0 = aligned_source_f0.index((.., processed_frames as i32..end as i32));
 
-            let (chunk_mel_frames, chunk_wave) = self.diffuse_and_vocode_chunk(
+            let (chunk_mel_frames, chunk_waveforms) = self.diffuse_and_vocode_chunk(
                 prompt,
                 &cat_condition,
                 &cat_style_cond,
@@ -330,40 +359,44 @@ impl YingMusicSvc {
                     }
                 },
             )?;
-            if processed_frames == 0 {
-                if is_last_chunk {
-                    generated.extend_from_slice(&chunk_wave);
-                    break;
-                }
-                ensure!(
-                    chunk_wave.len() > overlap_wave_len,
-                    "generated chunk is shorter than overlap"
-                );
-                let keep = chunk_wave.len() - overlap_wave_len;
-                generated.extend_from_slice(&chunk_wave[..keep]);
-                previous_overlap = chunk_wave[keep..].to_vec();
-            } else if is_last_chunk {
-                generated.extend(crossfade(&previous_overlap, &chunk_wave, overlap_wave_len)?);
-                break;
-            } else {
-                ensure!(
-                    chunk_wave.len() > overlap_wave_len,
-                    "generated chunk is shorter than overlap"
-                );
-                let keep = chunk_wave.len() - overlap_wave_len;
-                generated.extend(crossfade(
-                    &previous_overlap,
-                    &chunk_wave[..keep],
+            stitch_chunk(
+                &mut generated_pupu,
+                &mut previous_pupu_overlap,
+                &chunk_waveforms.pupu,
+                processed_frames == 0,
+                is_last_chunk,
+                overlap_wave_len,
+            )?;
+            ensure!(
+                chunk_waveforms.re_f0.is_some() == params.resynth_with_explicit_f0,
+                "re-f0 chunk output does not match inference parameters"
+            );
+            if let Some(chunk_re_f0) = chunk_waveforms.re_f0.as_deref() {
+                stitch_chunk(
+                    generated_re_f0
+                        .as_mut()
+                        .expect("re-f0 output must be initialized"),
+                    previous_re_f0_overlap
+                        .as_mut()
+                        .expect("re-f0 overlap must be initialized"),
+                    chunk_re_f0,
+                    processed_frames == 0,
+                    is_last_chunk,
                     overlap_wave_len,
-                )?);
-                previous_overlap = chunk_wave[keep..].to_vec();
+                )?;
+            }
+            if is_last_chunk {
+                break;
             }
 
             processed_frames += chunk_mel_frames - OVERLAP_FRAME_LEN;
             chunk_index += 1;
         }
 
-        Ok(generated)
+        Ok(VocoderWaveforms {
+            pupu: generated_pupu,
+            re_f0: generated_re_f0,
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -378,7 +411,7 @@ impl YingMusicSvc {
         chunk_index: usize,
         total_chunks: usize,
         on_step: &mut dyn FnMut(),
-    ) -> Result<(usize, Vec<f32>)> {
+    ) -> Result<(usize, VocoderWaveforms)> {
         let chunk_start = Instant::now();
         let prompt_len = prompt.dim(2);
         let total_len = cat_condition.dim(1);
@@ -434,16 +467,73 @@ impl YingMusicSvc {
             .pupu_vocoder
             .infer_mel(&spec_a, target_len as usize * HOP_LENGTH)?;
         let intermediate = intermediate.reshape(&[1, target_len * HOP_LENGTH as i32])?;
-        let waveform = self.pc_nsf_hifigan.infer(&intermediate, f0)?;
-        let waveform = waveform.as_slice::<f32>().to_vec();
+        intermediate.eval()?;
+        let pupu = intermediate.as_slice::<f32>().to_vec();
+        let re_f0 = if params.resynth_with_explicit_f0 {
+            let waveform = self.pc_nsf_hifigan.infer(&intermediate, f0)?;
+            Some(waveform.as_slice::<f32>().to_vec())
+        } else {
+            None
+        };
         info!(
             "diffusion chunk {}/{}          {}",
             chunk_index + 1,
             total_chunks,
             format_duration(chunk_start.elapsed())
         );
-        Ok((target_len as usize, waveform))
+        Ok((target_len as usize, VocoderWaveforms { pupu, re_f0 }))
     }
+}
+
+struct VocoderWaveforms {
+    pupu: Vec<f32>,
+    re_f0: Option<Vec<f32>>,
+}
+
+fn apply_gain_db(samples: &mut [f32], gain_db: f32) {
+    let scale = 10.0_f32.powf(gain_db / 20.0);
+    for sample in samples {
+        *sample *= scale;
+    }
+}
+
+fn stitch_chunk(
+    generated: &mut Vec<f32>,
+    previous_overlap: &mut Vec<f32>,
+    chunk: &[f32],
+    is_first_chunk: bool,
+    is_last_chunk: bool,
+    overlap: usize,
+) -> Result<()> {
+    if is_first_chunk {
+        if is_last_chunk {
+            generated.extend_from_slice(chunk);
+            return Ok(());
+        }
+        ensure!(
+            chunk.len() > overlap,
+            "generated chunk is shorter than overlap"
+        );
+        let keep = chunk.len() - overlap;
+        generated.extend_from_slice(&chunk[..keep]);
+        previous_overlap.extend_from_slice(&chunk[keep..]);
+        return Ok(());
+    }
+
+    if is_last_chunk {
+        generated.extend(crossfade(previous_overlap, chunk, overlap)?);
+        return Ok(());
+    }
+
+    ensure!(
+        chunk.len() > overlap,
+        "generated chunk is shorter than overlap"
+    );
+    let keep = chunk.len() - overlap;
+    generated.extend(crossfade(previous_overlap, &chunk[..keep], overlap)?);
+    previous_overlap.clear();
+    previous_overlap.extend_from_slice(&chunk[keep..]);
+    Ok(())
 }
 
 fn time_stage<T>(name: &str, f: impl FnOnce() -> Result<T>) -> Result<T> {
