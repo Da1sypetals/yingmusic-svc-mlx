@@ -10,7 +10,7 @@ fcpe-mlxrs = { version = "0.1.0", path = "mlx-vocoders/fcpe-mlx" }
 hound = "3.5.1"
 log = "0.4.32"
 mel_spec = "0.4.0"
-mlx-rs = { git = "https://github.com/blossom-slopware/mlx-rs.git", rev = "b81194a47c2c6ba4ecb0cf370e4f0d941f52dd5d", version = "0.25.3", features = ["accelerate", "metal"] }
+mlx-rs = { git = "https://github.com/blossom-slopware/mlx-rs.git", rev = "b9a843246bc494da02d680835e6c29c1056835b0", version = "0.25.3", features = ["accelerate", "metal"] }
 oxiaudio-decode = "0.1.1"
 pc-nsf-hifigan = { version = "0.1.0", path = "mlx-vocoders/crates/pc-nsf-hifigan" }
 pupu-vocoder = { version = "0.1.0", path = "mlx-vocoders/crates/pupu-vocoder" }
