@@ -48,6 +48,7 @@ fn main() -> Result<()> {
         cfg_rate: args.cfg_rate,
         input_gain_db: args.input_gain_db,
         resynth_with_explicit_f0: args.resynth_with_explicit_f0,
+        collect_video_mel: false,
     };
 
     let mut svc = YingMusicSvc::new(&paths)?;

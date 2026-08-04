@@ -6,4 +6,4 @@ mod layers;
 mod models;
 mod signal;
 
-pub use crate::core::{InferParams, Progress, YingMusicSvc, YingMusicSvcPaths};
+pub use crate::core::{InferParams, MelVideo, Progress, YingMusicSvc, YingMusicSvcPaths};

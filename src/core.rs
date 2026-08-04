@@ -40,6 +40,18 @@ pub struct InferParams {
     pub cfg_rate: f32,
     pub input_gain_db: f32,
     pub resynth_with_explicit_f0: bool,
+    pub collect_video_mel: bool,
+}
+
+pub struct MelVideo {
+    pub steps: usize,
+    pub num_mels: usize,
+    pub num_frames: usize,
+    pub values: Vec<f32>,
+}
+
+pub struct InferResult {
+    pub mel_video: Option<MelVideo>,
 }
 
 pub enum Progress {
@@ -89,7 +101,7 @@ impl YingMusicSvc {
         output_path: impl AsRef<Path>,
         re_f0_output_path: Option<&Path>,
         mut progress: Option<&mut F>,
-    ) -> Result<()> {
+    ) -> Result<InferResult> {
         ensure!(
             params.diffusion_steps > 0,
             "diffusion_steps must be positive"
@@ -243,7 +255,9 @@ impl YingMusicSvc {
             })?;
         }
         print_timing("inference total", total_start.elapsed());
-        Ok(())
+        Ok(InferResult {
+            mel_video: waveforms.mel_video,
+        })
     }
 
     fn whisper_content(&mut self, audio_16k: &[f32]) -> Result<Array> {
@@ -325,6 +339,11 @@ impl YingMusicSvc {
         let mut previous_pupu_overlap = Vec::new();
         let mut generated_re_f0 = params.resynth_with_explicit_f0.then(Vec::new);
         let mut previous_re_f0_overlap = params.resynth_with_explicit_f0.then(Vec::new);
+        let video_frames = source_frames.min(1280);
+        let mut video_values = params
+            .collect_video_mel
+            .then(|| vec![0.0; params.diffusion_steps * SVC_NUM_MELS * video_frames]);
+        let mut video_weights = params.collect_video_mel.then(|| vec![0.0; video_frames]);
         let mut chunk_index = 0usize;
         let total_chunks =
             count_diffusion_chunks(source_frames, max_source_window, OVERLAP_FRAME_LEN);
@@ -359,6 +378,23 @@ impl YingMusicSvc {
                     }
                 },
             )?;
+            if let Some(chunk_mel_steps) = chunk_waveforms.mel_steps.as_deref() {
+                accumulate_video_mel(
+                    video_values
+                        .as_mut()
+                        .expect("video values must be initialized"),
+                    video_weights
+                        .as_mut()
+                        .expect("video weights must be initialized"),
+                    chunk_mel_steps,
+                    params.diffusion_steps,
+                    chunk_mel_frames,
+                    processed_frames,
+                    source_frames,
+                    processed_frames == 0,
+                    is_last_chunk,
+                )?;
+            }
             stitch_chunk(
                 &mut generated_pupu,
                 &mut previous_pupu_overlap,
@@ -393,9 +429,32 @@ impl YingMusicSvc {
             chunk_index += 1;
         }
 
+        let mel_video = match (video_values, video_weights) {
+            (Some(mut values), Some(weights)) => {
+                for step in 0..params.diffusion_steps {
+                    for mel in 0..SVC_NUM_MELS {
+                        let row_offset = (step * SVC_NUM_MELS + mel) * video_frames;
+                        for frame in 0..video_frames {
+                            ensure!(weights[frame] > 0.0, "video mel frame has no samples");
+                            values[row_offset + frame] /= weights[frame];
+                        }
+                    }
+                }
+                Some(MelVideo {
+                    steps: params.diffusion_steps,
+                    num_mels: SVC_NUM_MELS,
+                    num_frames: video_frames,
+                    values,
+                })
+            }
+            (None, None) => None,
+            _ => unreachable!("video mel buffers must be initialized together"),
+        };
+
         Ok(VocoderWaveforms {
             pupu: generated_pupu,
             re_f0: generated_re_f0,
+            mel_video,
         })
     }
 
@@ -411,7 +470,7 @@ impl YingMusicSvc {
         chunk_index: usize,
         total_chunks: usize,
         on_step: &mut dyn FnMut(),
-    ) -> Result<(usize, VocoderWaveforms)> {
+    ) -> Result<(usize, ChunkOutputs)> {
         let chunk_start = Instant::now();
         let prompt_len = prompt.dim(2);
         let total_len = cat_condition.dim(1);
@@ -436,6 +495,9 @@ impl YingMusicSvc {
             random::normal::<f32>(&[1, SVC_NUM_MELS as i32, target_len], None, None, None)?
                 .as_dtype(Dtype::Float16)?;
         let mut x = concatenate_axis(&[zero_prompt_mel.clone(), target_noise], 2)?;
+        let mut mel_steps = params.collect_video_mel.then(|| {
+            Vec::with_capacity(params.diffusion_steps * SVC_NUM_MELS * target_len as usize)
+        });
 
         for step in 0..params.diffusion_steps {
             let t_value = step as f32 / params.diffusion_steps as f32;
@@ -458,6 +520,11 @@ impl YingMusicSvc {
                 2,
             )?;
             x.eval()?;
+            if let Some(values) = mel_steps.as_mut() {
+                let target = x.index((.., .., prompt_len..)).as_dtype(Dtype::Float32)?;
+                target.eval()?;
+                values.extend_from_slice(target.as_slice::<f32>());
+            }
             on_step();
         }
 
@@ -481,13 +548,82 @@ impl YingMusicSvc {
             total_chunks,
             format_duration(chunk_start.elapsed())
         );
-        Ok((target_len as usize, VocoderWaveforms { pupu, re_f0 }))
+        Ok((
+            target_len as usize,
+            ChunkOutputs {
+                pupu,
+                re_f0,
+                mel_steps,
+            },
+        ))
     }
 }
 
 struct VocoderWaveforms {
     pupu: Vec<f32>,
     re_f0: Option<Vec<f32>>,
+    mel_video: Option<MelVideo>,
+}
+
+struct ChunkOutputs {
+    pupu: Vec<f32>,
+    re_f0: Option<Vec<f32>>,
+    mel_steps: Option<Vec<f32>>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn accumulate_video_mel(
+    output: &mut [f32],
+    weights: &mut [f32],
+    chunk: &[f32],
+    steps: usize,
+    chunk_frames: usize,
+    chunk_start: usize,
+    source_frames: usize,
+    is_first_chunk: bool,
+    is_last_chunk: bool,
+) -> Result<()> {
+    let video_frames = weights.len();
+    ensure!(video_frames > 0, "video mel must contain frames");
+    ensure!(
+        chunk.len() == steps * SVC_NUM_MELS * chunk_frames,
+        "video mel chunk length mismatch"
+    );
+    ensure!(
+        output.len() == steps * SVC_NUM_MELS * video_frames,
+        "video mel output length mismatch"
+    );
+
+    for local_frame in 0..chunk_frames {
+        let global_frame = chunk_start + local_frame;
+        ensure!(
+            global_frame < source_frames,
+            "video mel frame exceeds source"
+        );
+        let video_frame = global_frame * video_frames / source_frames;
+        let fade_in = if is_first_chunk || local_frame >= OVERLAP_FRAME_LEN {
+            1.0
+        } else {
+            (local_frame + 1) as f32 / (OVERLAP_FRAME_LEN + 1) as f32
+        };
+        let trailing = chunk_frames - local_frame;
+        let fade_out = if is_last_chunk || trailing > OVERLAP_FRAME_LEN {
+            1.0
+        } else {
+            trailing as f32 / (OVERLAP_FRAME_LEN + 1) as f32
+        };
+        let weight = fade_in.min(fade_out);
+        weights[video_frame] += weight;
+
+        for step in 0..steps {
+            for mel in 0..SVC_NUM_MELS {
+                let input_index = (step * SVC_NUM_MELS + mel) * chunk_frames + local_frame;
+                let output_index = (step * SVC_NUM_MELS + mel) * video_frames + video_frame;
+                output[output_index] += chunk[input_index] * weight;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn apply_gain_db(samples: &mut [f32], gain_db: f32) {
