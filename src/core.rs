@@ -56,7 +56,15 @@ pub struct InferResult {
 
 pub enum Progress {
     Stage(&'static str),
-    Diffusion { done: usize, total: usize },
+    Diffusion {
+        done: usize,
+        total: usize,
+    },
+    ChunkStage {
+        name: &'static str,
+        chunk: usize,
+        total: usize,
+    },
 }
 
 pub struct YingMusicSvc {
@@ -244,12 +252,13 @@ impl YingMusicSvc {
                 progress.as_deref_mut(),
             )
         })?;
-        stage!("write output");
+        stage!("write pupu output");
         time_stage("write pupu output wav", || {
             write_float_wav(output_path, &waveforms.pupu, MODEL_SAMPLE_RATE)
         })?;
         if let (Some(output_path), Some(waveform)) = (re_f0_output_path, waveforms.re_f0.as_deref())
         {
+            stage!("write re-f0 output");
             time_stage("write re-f0 output wav", || {
                 write_float_wav(output_path, waveform, MODEL_SAMPLE_RATE)
             })?;
@@ -347,9 +356,6 @@ impl YingMusicSvc {
         let mut chunk_index = 0usize;
         let total_chunks =
             count_diffusion_chunks(source_frames, max_source_window, OVERLAP_FRAME_LEN);
-        let total_steps = total_chunks * params.diffusion_steps;
-        let mut done_steps = 0usize;
-
         while processed_frames < source_frames {
             let end = (processed_frames + max_source_window).min(source_frames);
             let is_last_chunk = end >= source_frames;
@@ -368,17 +374,16 @@ impl YingMusicSvc {
                 params,
                 chunk_index,
                 total_chunks,
-                &mut || {
-                    done_steps += 1;
-                    if let Some(cb) = progress.as_mut() {
-                        cb(Progress::Diffusion {
-                            done: done_steps,
-                            total: total_steps,
-                        });
-                    }
-                },
+                progress.as_deref_mut(),
             )?;
             if let Some(chunk_mel_steps) = chunk_waveforms.mel_steps.as_deref() {
+                if let Some(cb) = progress.as_mut() {
+                    cb(Progress::ChunkStage {
+                        name: "collect video mel",
+                        chunk: chunk_index + 1,
+                        total: total_chunks,
+                    });
+                }
                 accumulate_video_mel(
                     video_values
                         .as_mut()
@@ -394,6 +399,13 @@ impl YingMusicSvc {
                     processed_frames == 0,
                     is_last_chunk,
                 )?;
+            }
+            if let Some(cb) = progress.as_mut() {
+                cb(Progress::ChunkStage {
+                    name: "stitch audio",
+                    chunk: chunk_index + 1,
+                    total: total_chunks,
+                });
             }
             stitch_chunk(
                 &mut generated_pupu,
@@ -429,6 +441,11 @@ impl YingMusicSvc {
             chunk_index += 1;
         }
 
+        if video_values.is_some()
+            && let Some(cb) = progress.as_mut()
+        {
+            cb(Progress::Stage("assemble video mel"));
+        }
         let mel_video = match (video_values, video_weights) {
             (Some(mut values), Some(weights)) => {
                 for step in 0..params.diffusion_steps {
@@ -459,7 +476,7 @@ impl YingMusicSvc {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn diffuse_and_vocode_chunk(
+    fn diffuse_and_vocode_chunk<F: FnMut(Progress)>(
         &mut self,
         prompt: &Array,
         cat_condition: &Array,
@@ -469,7 +486,7 @@ impl YingMusicSvc {
         params: &InferParams,
         chunk_index: usize,
         total_chunks: usize,
-        on_step: &mut dyn FnMut(),
+        mut progress: Option<&mut F>,
     ) -> Result<(usize, ChunkOutputs)> {
         let chunk_start = Instant::now();
         let prompt_len = prompt.dim(2);
@@ -525,11 +542,23 @@ impl YingMusicSvc {
                 target.eval()?;
                 values.extend_from_slice(target.as_slice::<f32>());
             }
-            on_step();
+            if let Some(cb) = progress.as_mut() {
+                cb(Progress::Diffusion {
+                    done: chunk_index * params.diffusion_steps + step + 1,
+                    total: total_chunks * params.diffusion_steps,
+                });
+            }
         }
 
         let vc_target = x.index((.., .., prompt_len..)).as_dtype(Dtype::Float32)?;
         let spec_a = vc_target.transpose_axes(&[0, 2, 1])?;
+        if let Some(cb) = progress.as_mut() {
+            cb(Progress::ChunkStage {
+                name: "pupu vocoder",
+                chunk: chunk_index + 1,
+                total: total_chunks,
+            });
+        }
         let intermediate = self
             .pupu_vocoder
             .infer_mel(&spec_a, target_len as usize * HOP_LENGTH)?;
@@ -537,6 +566,13 @@ impl YingMusicSvc {
         intermediate.eval()?;
         let pupu = intermediate.as_slice::<f32>().to_vec();
         let re_f0 = if params.resynth_with_explicit_f0 {
+            if let Some(cb) = progress.as_mut() {
+                cb(Progress::ChunkStage {
+                    name: "pc-nsf-hifigan",
+                    chunk: chunk_index + 1,
+                    total: total_chunks,
+                });
+            }
             let waveform = self.pc_nsf_hifigan.infer(&intermediate, f0)?;
             Some(waveform.as_slice::<f32>().to_vec())
         } else {
