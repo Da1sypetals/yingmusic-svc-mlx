@@ -19,3 +19,4 @@ pupu-vocoder = { version = "0.1.0", path = "mlx-vocoders/crates/pupu-vocoder" }
 clap = { version = "4.6.1", features = ["derive"] }
 env_logger = "0.11.10"
 indicatif = "0.18.4"
+metal = "0.33.0"

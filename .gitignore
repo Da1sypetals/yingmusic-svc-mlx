@@ -1,6 +1,7 @@
 checkpoints/
 /audio
 /target/
+/scratch/
 # /so-vits-svc
 /intermediate
 
@@ -31,7 +32,7 @@ predictions/
 # ==============================================================================
 # MODEL CHECKPOINTS & WEIGHTS (Use Git LFS, Hugging Face, or S3 instead)
 # ==============================================================================
-models/
+/models/
 checkpoints/
 weights/
 *.pt

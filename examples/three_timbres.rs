@@ -75,6 +75,10 @@ fn main() -> Result<()> {
                     bar.set_length(total as u64);
                     bar.set_position(done as u64);
                 }
+                Progress::ChunkStage { name, chunk, total } => {
+                    last_stage = format!("{name} {chunk}/{total}");
+                    bar.set_message(last_stage.clone());
+                }
             }),
         )?;
         bar.finish_and_clear();
