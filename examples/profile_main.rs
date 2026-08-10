@@ -4,7 +4,7 @@ use metal::{CaptureDescriptor, CaptureManager, Device, MTLCaptureDestination};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
-use yingmusic::{InferParams, Progress, YingMusicSvc, YingMusicSvcPaths};
+use yingmusic::{F0Estimator, InferParams, Progress, YingMusicSvc, YingMusicSvcPaths};
 
 #[derive(Parser, Debug)]
 struct Args {
@@ -41,6 +41,7 @@ fn main() -> Result<()> {
 
     let paths = YingMusicSvcPaths {
         whisper: args.checkpoints.join("whisper.safetensors"),
+        rmvpe: args.checkpoints.join("rmvpe.safetensors"),
         fcpe: args.checkpoints.join("fcpe.safetensors"),
         campplus: args.checkpoints.join("campplus.safetensors"),
         yingmusic: args.checkpoints.join("yingmusic_step_000640.safetensors"),
@@ -50,11 +51,12 @@ fn main() -> Result<()> {
         pc_nsf_hifigan: args.checkpoints.join("vocoders/pc-nsf-hifigan.safetensors"),
     };
     let params = InferParams {
+        f0_estimator: F0Estimator::Rmvpe,
         diffusion_steps: args.diffusion_steps,
         pitch_shift: args.pitch_shift,
         cfg_rate: args.cfg_rate,
         input_gain_db: args.input_gain_db,
-        resynth_with_explicit_f0: false,
+        keep_first_vocoder_output: false,
         collect_video_mel: false,
     };
     let mut svc = YingMusicSvc::new(&paths)?;

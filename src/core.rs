@@ -4,7 +4,7 @@ use crate::consts::{
     SVC_NUM_MELS, SVC_WIN_SIZE, WHISPER_OVERLAP_FRAMES, WHISPER_OVERLAP_SAMPLES,
     WHISPER_WINDOW_SAMPLES,
 };
-use crate::f0::FcpeEstimator;
+use crate::f0::{F0Estimator, F0Estimators};
 use crate::io::{load_audio_mono, resample_mono, write_float_wav};
 use crate::models::YingMusicModel;
 use crate::models::campplus::CampPlus;
@@ -27,6 +27,7 @@ use std::time::{Duration, Instant};
 
 pub struct YingMusicSvcPaths {
     pub whisper: PathBuf,
+    pub rmvpe: PathBuf,
     pub fcpe: PathBuf,
     pub campplus: PathBuf,
     pub yingmusic: PathBuf,
@@ -35,11 +36,12 @@ pub struct YingMusicSvcPaths {
 }
 
 pub struct InferParams {
+    pub f0_estimator: F0Estimator,
     pub diffusion_steps: usize,
     pub pitch_shift: f32,
     pub cfg_rate: f32,
     pub input_gain_db: f32,
-    pub resynth_with_explicit_f0: bool,
+    pub keep_first_vocoder_output: bool,
     pub collect_video_mel: bool,
 }
 
@@ -69,7 +71,7 @@ pub enum Progress {
 
 pub struct YingMusicSvc {
     whisper: WhisperEncoder,
-    fcpe: FcpeEstimator,
+    f0_estimators: F0Estimators,
     campplus: CampPlus,
     model: YingMusicModel,
     pupu_vocoder: PupuVocoder,
@@ -80,7 +82,9 @@ impl YingMusicSvc {
     pub fn new(paths: &YingMusicSvcPaths) -> Result<Self> {
         let total_start = Instant::now();
         let whisper = time_stage("load whisper", || WhisperEncoder::load(&paths.whisper))?;
-        let fcpe = time_stage("load fcpe", || FcpeEstimator::load(&paths.fcpe))?;
+        let f0_estimators = time_stage("load rmvpe", || {
+            F0Estimators::load(&paths.rmvpe, &paths.fcpe)
+        })?;
         let campplus = time_stage("load campplus", || CampPlus::load(&paths.campplus))?;
         let model = time_stage("load yingmusic", || YingMusicModel::load(&paths.yingmusic))?;
         let pupu_vocoder = time_stage("load pupu vocoder", || {
@@ -93,7 +97,7 @@ impl YingMusicSvc {
 
         Ok(Self {
             whisper,
-            fcpe,
+            f0_estimators,
             campplus,
             model,
             pupu_vocoder,
@@ -107,7 +111,7 @@ impl YingMusicSvc {
         target_audio: impl AsRef<Path>,
         params: &InferParams,
         output_path: impl AsRef<Path>,
-        re_f0_output_path: Option<&Path>,
+        first_vocoder_output_path: Option<&Path>,
         mut progress: Option<&mut F>,
     ) -> Result<InferResult> {
         ensure!(
@@ -123,8 +127,8 @@ impl YingMusicSvc {
             "input_gain_db must use 0.5 dB steps"
         );
         ensure!(
-            params.resynth_with_explicit_f0 == re_f0_output_path.is_some(),
-            "re_f0 output path must match resynth_with_explicit_f0"
+            params.keep_first_vocoder_output == first_vocoder_output_path.is_some(),
+            "first vocoder output path must match keep_first_vocoder_output"
         );
         let total_start = Instant::now();
         macro_rules! stage {
@@ -200,9 +204,15 @@ impl YingMusicSvc {
         let reference_content = time_stage("reference whisper", || {
             self.whisper_content(&reference_audio_16k)
         })?;
-        let source_f0 = time_stage("source fcpe", || self.fcpe.estimate(&source_audio_16k))?;
-        let reference_f0 = time_stage("reference fcpe", || {
-            self.fcpe.estimate(&reference_audio_16k)
+        let source_f0_stage = format!("source {}", params.f0_estimator.name());
+        let source_f0 = time_stage(&source_f0_stage, || {
+            self.f0_estimators
+                .estimate(params.f0_estimator, &source_audio_16k)
+        })?;
+        let reference_f0_stage = format!("reference {}", params.f0_estimator.name());
+        let reference_f0 = time_stage(&reference_f0_stage, || {
+            self.f0_estimators
+                .estimate(params.f0_estimator, &reference_audio_16k)
         })?;
         let shifted_source_f0 = time_stage("shift source f0", || {
             let value = shift_f0_forced(&source_f0, params.pitch_shift)?;
@@ -252,14 +262,16 @@ impl YingMusicSvc {
                 progress.as_deref_mut(),
             )
         })?;
-        stage!("write pupu output");
-        time_stage("write pupu output wav", || {
-            write_float_wav(output_path, &waveforms.pupu, MODEL_SAMPLE_RATE)
+        stage!("write output");
+        time_stage("write output wav", || {
+            write_float_wav(output_path, &waveforms.output, MODEL_SAMPLE_RATE)
         })?;
-        if let (Some(output_path), Some(waveform)) = (re_f0_output_path, waveforms.re_f0.as_deref())
-        {
-            stage!("write re-f0 output");
-            time_stage("write re-f0 output wav", || {
+        if let (Some(output_path), Some(waveform)) = (
+            first_vocoder_output_path,
+            waveforms.first_vocoder.as_deref(),
+        ) {
+            stage!("write first vocoder output");
+            time_stage("write first vocoder output wav", || {
                 write_float_wav(output_path, waveform, MODEL_SAMPLE_RATE)
             })?;
         }
@@ -344,14 +356,15 @@ impl YingMusicSvc {
         let overlap_wave_len = OVERLAP_FRAME_LEN * HOP_LENGTH;
 
         let mut processed_frames = 0usize;
-        let mut generated_pupu = Vec::new();
-        let mut previous_pupu_overlap = Vec::new();
-        let mut generated_re_f0 = params.resynth_with_explicit_f0.then(Vec::new);
-        let mut previous_re_f0_overlap = params.resynth_with_explicit_f0.then(Vec::new);
+        let mut generated_output = Vec::new();
+        let mut previous_output_overlap = Vec::new();
+        let mut generated_first_vocoder = params.keep_first_vocoder_output.then(Vec::new);
+        let mut previous_first_vocoder_overlap = params.keep_first_vocoder_output.then(Vec::new);
         let video_frames = source_frames.min(1280);
+        let video_steps = params.diffusion_steps + 1;
         let mut video_values = params
             .collect_video_mel
-            .then(|| vec![0.0; params.diffusion_steps * SVC_NUM_MELS * video_frames]);
+            .then(|| vec![0.0; video_steps * SVC_NUM_MELS * video_frames]);
         let mut video_weights = params.collect_video_mel.then(|| vec![0.0; video_frames]);
         let mut chunk_index = 0usize;
         let total_chunks =
@@ -392,7 +405,7 @@ impl YingMusicSvc {
                         .as_mut()
                         .expect("video weights must be initialized"),
                     chunk_mel_steps,
-                    params.diffusion_steps,
+                    video_steps,
                     chunk_mel_frames,
                     processed_frames,
                     source_frames,
@@ -408,26 +421,26 @@ impl YingMusicSvc {
                 });
             }
             stitch_chunk(
-                &mut generated_pupu,
-                &mut previous_pupu_overlap,
-                &chunk_waveforms.pupu,
+                &mut generated_output,
+                &mut previous_output_overlap,
+                &chunk_waveforms.output,
                 processed_frames == 0,
                 is_last_chunk,
                 overlap_wave_len,
             )?;
             ensure!(
-                chunk_waveforms.re_f0.is_some() == params.resynth_with_explicit_f0,
-                "re-f0 chunk output does not match inference parameters"
+                chunk_waveforms.first_vocoder.is_some() == params.keep_first_vocoder_output,
+                "first vocoder chunk output does not match inference parameters"
             );
-            if let Some(chunk_re_f0) = chunk_waveforms.re_f0.as_deref() {
+            if let Some(chunk_first_vocoder) = chunk_waveforms.first_vocoder.as_deref() {
                 stitch_chunk(
-                    generated_re_f0
+                    generated_first_vocoder
                         .as_mut()
-                        .expect("re-f0 output must be initialized"),
-                    previous_re_f0_overlap
+                        .expect("first vocoder output must be initialized"),
+                    previous_first_vocoder_overlap
                         .as_mut()
-                        .expect("re-f0 overlap must be initialized"),
-                    chunk_re_f0,
+                        .expect("first vocoder overlap must be initialized"),
+                    chunk_first_vocoder,
                     processed_frames == 0,
                     is_last_chunk,
                     overlap_wave_len,
@@ -448,7 +461,7 @@ impl YingMusicSvc {
         }
         let mel_video = match (video_values, video_weights) {
             (Some(mut values), Some(weights)) => {
-                for step in 0..params.diffusion_steps {
+                for step in 0..video_steps {
                     for mel in 0..SVC_NUM_MELS {
                         let row_offset = (step * SVC_NUM_MELS + mel) * video_frames;
                         for frame in 0..video_frames {
@@ -458,7 +471,7 @@ impl YingMusicSvc {
                     }
                 }
                 Some(MelVideo {
-                    steps: params.diffusion_steps,
+                    steps: video_steps,
                     num_mels: SVC_NUM_MELS,
                     num_frames: video_frames,
                     values,
@@ -469,8 +482,8 @@ impl YingMusicSvc {
         };
 
         Ok(VocoderWaveforms {
-            pupu: generated_pupu,
-            re_f0: generated_re_f0,
+            output: generated_output,
+            first_vocoder: generated_first_vocoder,
             mel_video,
         })
     }
@@ -513,8 +526,13 @@ impl YingMusicSvc {
                 .as_dtype(Dtype::Float16)?;
         let mut x = concatenate_axis(&[zero_prompt_mel.clone(), target_noise], 2)?;
         let mut mel_steps = params.collect_video_mel.then(|| {
-            Vec::with_capacity(params.diffusion_steps * SVC_NUM_MELS * target_len as usize)
+            Vec::with_capacity((params.diffusion_steps + 1) * SVC_NUM_MELS * target_len as usize)
         });
+        if let Some(values) = mel_steps.as_mut() {
+            let target = x.index((.., .., prompt_len..)).as_dtype(Dtype::Float32)?;
+            target.eval()?;
+            values.extend_from_slice(target.as_slice::<f32>());
+        }
 
         for step in 0..params.diffusion_steps {
             let t_value = step as f32 / params.diffusion_steps as f32;
@@ -564,20 +582,18 @@ impl YingMusicSvc {
             .infer_mel(&spec_a, target_len as usize * HOP_LENGTH)?;
         let intermediate = intermediate.reshape(&[1, target_len * HOP_LENGTH as i32])?;
         intermediate.eval()?;
-        let pupu = intermediate.as_slice::<f32>().to_vec();
-        let re_f0 = if params.resynth_with_explicit_f0 {
-            if let Some(cb) = progress.as_mut() {
-                cb(Progress::ChunkStage {
-                    name: "pc-nsf-hifigan",
-                    chunk: chunk_index + 1,
-                    total: total_chunks,
-                });
-            }
-            let waveform = self.pc_nsf_hifigan.infer(&intermediate, f0)?;
-            Some(waveform.as_slice::<f32>().to_vec())
-        } else {
-            None
-        };
+        let first_vocoder = params
+            .keep_first_vocoder_output
+            .then(|| intermediate.as_slice::<f32>().to_vec());
+        if let Some(cb) = progress.as_mut() {
+            cb(Progress::ChunkStage {
+                name: "pc-nsf-hifigan",
+                chunk: chunk_index + 1,
+                total: total_chunks,
+            });
+        }
+        let output = self.pc_nsf_hifigan.infer(&intermediate, f0)?;
+        let output = output.as_slice::<f32>().to_vec();
         info!(
             "diffusion chunk {}/{}          {}",
             chunk_index + 1,
@@ -587,8 +603,8 @@ impl YingMusicSvc {
         Ok((
             target_len as usize,
             ChunkOutputs {
-                pupu,
-                re_f0,
+                output,
+                first_vocoder,
                 mel_steps,
             },
         ))
@@ -596,14 +612,14 @@ impl YingMusicSvc {
 }
 
 struct VocoderWaveforms {
-    pupu: Vec<f32>,
-    re_f0: Option<Vec<f32>>,
+    output: Vec<f32>,
+    first_vocoder: Option<Vec<f32>>,
     mel_video: Option<MelVideo>,
 }
 
 struct ChunkOutputs {
-    pupu: Vec<f32>,
-    re_f0: Option<Vec<f32>>,
+    output: Vec<f32>,
+    first_vocoder: Option<Vec<f32>>,
     mel_steps: Option<Vec<f32>>,
 }
 

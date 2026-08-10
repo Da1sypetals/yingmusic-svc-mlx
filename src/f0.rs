@@ -2,8 +2,10 @@ use anyhow::{Result, ensure};
 use fcpe_mlxrs::{
     CFNaiveMelPE, build_hann_window, build_mel_filterbank, postprocess_f0, wav_to_mel,
 };
+use log::info;
 use mlx_rs::Array;
-use std::path::Path;
+use rmvpe_rs::Rmvpe;
+use std::path::{Path, PathBuf};
 
 const SAMPLE_RATE: f32 = 16_000.0;
 const FFT_SIZE: i32 = 1_024;
@@ -11,15 +13,75 @@ const MEL_BINS: i32 = 128;
 const FMIN: f32 = 0.0;
 const FMAX: f32 = 8_000.0;
 const DECODER_THRESHOLD: f32 = 0.006;
+const RMVPE_THRESHOLD: f32 = 0.03;
 
-pub(crate) struct FcpeEstimator {
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum F0Estimator {
+    #[default]
+    Rmvpe,
+    Fcpe,
+}
+
+impl F0Estimator {
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Rmvpe => "rmvpe",
+            Self::Fcpe => "fcpe",
+        }
+    }
+}
+
+pub(crate) struct F0Estimators {
+    rmvpe: Rmvpe,
+    fcpe_path: PathBuf,
+    fcpe: Option<FcpeEstimator>,
+}
+
+impl F0Estimators {
+    pub(crate) fn load(rmvpe_path: &Path, fcpe_path: &Path) -> Result<Self> {
+        ensure!(
+            rmvpe_path.is_file(),
+            "RMVPE checkpoint not found: {}",
+            rmvpe_path.display()
+        );
+        Ok(Self {
+            rmvpe: Rmvpe::new(rmvpe_path)?,
+            fcpe_path: fcpe_path.to_owned(),
+            fcpe: None,
+        })
+    }
+
+    pub(crate) fn estimate(&mut self, estimator: F0Estimator, audio_16k: &[f32]) -> Result<Array> {
+        ensure!(!audio_16k.is_empty(), "cannot estimate F0 from empty audio");
+        match estimator {
+            F0Estimator::Rmvpe => {
+                let f0 = self.rmvpe.infer(audio_16k, RMVPE_THRESHOLD)?;
+                let f0 = Array::from_slice(&f0, &[1, f0.len() as i32]);
+                f0.eval()?;
+                Ok(f0)
+            }
+            F0Estimator::Fcpe => {
+                if self.fcpe.is_none() {
+                    info!("loading FCPE on first use: {}", self.fcpe_path.display());
+                    self.fcpe = Some(FcpeEstimator::load(&self.fcpe_path)?);
+                }
+                self.fcpe
+                    .as_mut()
+                    .expect("FCPE must be loaded")
+                    .estimate(audio_16k)
+            }
+        }
+    }
+}
+
+struct FcpeEstimator {
     model: CFNaiveMelPE,
     mel_basis: Array,
     hann_window: Array,
 }
 
 impl FcpeEstimator {
-    pub(crate) fn load(path: &Path) -> Result<Self> {
+    fn load(path: &Path) -> Result<Self> {
         ensure!(
             path.is_file(),
             "FCPE checkpoint not found: {}",
@@ -32,7 +94,7 @@ impl FcpeEstimator {
         })
     }
 
-    pub(crate) fn estimate(&mut self, audio_16k: &[f32]) -> Result<Array> {
+    fn estimate(&mut self, audio_16k: &[f32]) -> Result<Array> {
         ensure!(!audio_16k.is_empty(), "cannot estimate F0 from empty audio");
         let waveform = Array::from_slice(audio_16k, &[1, audio_16k.len() as i32]);
         let mel = wav_to_mel(&waveform, &self.mel_basis, &self.hann_window);
