@@ -4,7 +4,7 @@ use fcpe_mlxrs::{
 };
 use log::info;
 use mlx_rs::Array;
-use rmvpe_rs::Rmvpe;
+use rmvpe_mlx::Rmvpe;
 use std::path::{Path, PathBuf};
 
 const SAMPLE_RATE: f32 = 16_000.0;
