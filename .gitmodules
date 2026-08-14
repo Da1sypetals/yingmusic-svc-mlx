@@ -1,3 +1,6 @@
 [submodule "mlx-vocoders"]
 	path = mlx-vocoders
 	url = https://github.com/Da1sypetals/mlx-vocoders.git
+[submodule "rmvpe-mlx"]
+	path = rmvpe-mlx
+	url = git@github.com:blossom-slopware/rmvpe-mlx.git

@@ -14,7 +14,7 @@ mlx-rs = { git = "https://github.com/blossom-slopware/mlx-rs.git", rev = "b9a843
 oxiaudio-decode = "0.1.1"
 pc-nsf-hifigan = { version = "0.1.0", path = "mlx-vocoders/crates/pc-nsf-hifigan" }
 pupu-vocoder = { version = "0.1.0", path = "mlx-vocoders/crates/pupu-vocoder" }
-rmvpe-mlx = { path = "../rmvpe-mlx" }
+rmvpe-mlx = { path = "rmvpe-mlx" }
 
 [dev-dependencies]
 clap = { version = "4.6.1", features = ["derive"] }
