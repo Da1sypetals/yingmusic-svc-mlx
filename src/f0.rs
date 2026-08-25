@@ -31,14 +31,14 @@ impl F0Estimator {
     }
 }
 
-pub(crate) struct F0Estimators {
+pub struct F0Estimators {
     rmvpe: Rmvpe,
     fcpe_path: PathBuf,
     fcpe: Option<FcpeEstimator>,
 }
 
 impl F0Estimators {
-    pub(crate) fn load(rmvpe_path: &Path, fcpe_path: &Path) -> Result<Self> {
+    pub fn load(rmvpe_path: &Path, fcpe_path: &Path) -> Result<Self> {
         ensure!(
             rmvpe_path.is_file(),
             "RMVPE checkpoint not found: {}",
@@ -71,6 +71,11 @@ impl F0Estimators {
                     .estimate(audio_16k)
             }
         }
+    }
+
+    pub fn estimate_f0(&mut self, estimator: F0Estimator, audio_16k: &[f32]) -> Result<Vec<f32>> {
+        let f0 = self.estimate(estimator, audio_16k)?;
+        Ok(f0.as_slice::<f32>().to_vec())
     }
 }
 

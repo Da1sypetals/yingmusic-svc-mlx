@@ -56,6 +56,23 @@ pub struct InferResult {
     pub mel_video: Option<MelVideo>,
 }
 
+pub struct InferSamplesResult {
+    pub audio: Vec<f32>,
+    pub first_vocoder: Option<Vec<f32>>,
+    pub f0: Vec<f32>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Cancelled;
+
+impl std::fmt::Display for Cancelled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("inference cancelled")
+    }
+}
+
+impl std::error::Error for Cancelled {}
+
 pub enum Progress {
     Stage(&'static str),
     Diffusion {
@@ -114,32 +131,15 @@ impl YingMusicSvc {
         first_vocoder_output_path: Option<&Path>,
         mut progress: Option<&mut F>,
     ) -> Result<InferResult> {
-        ensure!(
-            params.diffusion_steps > 0,
-            "diffusion_steps must be positive"
-        );
-        ensure!(
-            params.input_gain_db.is_finite() && (-12.0..=3.0).contains(&params.input_gain_db),
-            "input_gain_db must be within -12 dB and +3 dB"
-        );
-        ensure!(
-            (params.input_gain_db * 2.0).fract() == 0.0,
-            "input_gain_db must use 0.5 dB steps"
-        );
+        validate_params(params)?;
         ensure!(
             params.keep_first_vocoder_output == first_vocoder_output_path.is_some(),
             "first vocoder output path must match keep_first_vocoder_output"
         );
         let total_start = Instant::now();
-        macro_rules! stage {
-            ($name:expr) => {
-                if let Some(cb) = progress.as_mut() {
-                    cb(Progress::Stage($name));
-                }
-            };
+        if let Some(cb) = progress.as_mut() {
+            cb(Progress::Stage("load audio"));
         }
-
-        stage!("load audio");
         let mut source_audio = time_stage("load source audio", || {
             load_audio_mono(source_audio, MODEL_SAMPLE_RATE)
         })?;
@@ -147,22 +147,97 @@ impl YingMusicSvc {
             apply_gain_db(&mut source_audio, params.input_gain_db);
             Ok(())
         })?;
-        let source_audio_16k = time_stage("resample source audio", || {
-            resample_mono(&source_audio, MODEL_SAMPLE_RATE, FEATURE_SAMPLE_RATE)
-        })?;
-
         let reference_audio = time_stage("load reference audio", || {
             load_audio_mono(target_audio, MODEL_SAMPLE_RATE)
         })?;
-        warn_long_reference(&reference_audio, MODEL_SAMPLE_RATE);
+
+        let mut adapter = |event: Progress| {
+            if let Some(cb) = progress.as_mut() {
+                cb(event);
+            }
+            true
+        };
+        let (waveforms, _) =
+            self.run_pipeline(&source_audio, &reference_audio, params, Some(&mut adapter))?;
+
+        adapter(Progress::Stage("write output"));
+        time_stage("write output wav", || {
+            write_float_wav(output_path, &waveforms.output, MODEL_SAMPLE_RATE)
+        })?;
+        if let (Some(output_path), Some(waveform)) = (
+            first_vocoder_output_path,
+            waveforms.first_vocoder.as_deref(),
+        ) {
+            adapter(Progress::Stage("write first vocoder output"));
+            time_stage("write first vocoder output wav", || {
+                write_float_wav(output_path, waveform, MODEL_SAMPLE_RATE)
+            })?;
+        }
+        print_timing("inference total", total_start.elapsed());
+        Ok(InferResult {
+            mel_video: waveforms.mel_video,
+        })
+    }
+
+    pub fn infer_samples<F: FnMut(Progress) -> bool>(
+        &mut self,
+        source_44k: &[f32],
+        reference_44k: &[f32],
+        params: &InferParams,
+        progress: Option<&mut F>,
+    ) -> Result<InferSamplesResult> {
+        validate_params(params)?;
+        ensure!(
+            !params.collect_video_mel,
+            "infer_samples does not support collect_video_mel"
+        );
+        ensure!(!source_44k.is_empty(), "source audio is empty");
+        ensure!(!reference_44k.is_empty(), "reference audio is empty");
+        let total_start = Instant::now();
+        let mut source_audio = source_44k.to_vec();
+        time_stage("apply input gain", || {
+            apply_gain_db(&mut source_audio, params.input_gain_db);
+            Ok(())
+        })?;
+        let (waveforms, f0) = self.run_pipeline(&source_audio, reference_44k, params, progress)?;
+        print_timing("inference total", total_start.elapsed());
+        Ok(InferSamplesResult {
+            audio: waveforms.output,
+            first_vocoder: waveforms.first_vocoder,
+            f0,
+        })
+    }
+
+    // source_audio 为已施加增益的 44.1k 单声道，reference_audio 为 44.1k 单声道
+    fn run_pipeline<F: FnMut(Progress) -> bool>(
+        &mut self,
+        source_audio: &[f32],
+        reference_audio: &[f32],
+        params: &InferParams,
+        mut progress: Option<&mut F>,
+    ) -> Result<(VocoderWaveforms, Vec<f32>)> {
+        macro_rules! stage {
+            ($name:expr) => {
+                if let Some(cb) = progress.as_mut() {
+                    if !cb(Progress::Stage($name)) {
+                        return Err(Cancelled.into());
+                    }
+                }
+            };
+        }
+
+        let source_audio_16k = time_stage("resample source audio", || {
+            resample_mono(source_audio, MODEL_SAMPLE_RATE, FEATURE_SAMPLE_RATE)
+        })?;
+        warn_long_reference(reference_audio, MODEL_SAMPLE_RATE);
         let reference_audio_16k = time_stage("resample reference audio", || {
-            resample_mono(&reference_audio, MODEL_SAMPLE_RATE, FEATURE_SAMPLE_RATE)
+            resample_mono(reference_audio, MODEL_SAMPLE_RATE, FEATURE_SAMPLE_RATE)
         })?;
 
         stage!("extract features");
         let source_mel = time_stage("source mel", || {
             let value = mel_spectrogram(
-                &source_audio,
+                source_audio,
                 SVC_N_FFT,
                 SVC_NUM_MELS,
                 MODEL_SAMPLE_RATE as usize,
@@ -176,7 +251,7 @@ impl YingMusicSvc {
         })?;
         let prompt = time_stage("reference mel", || {
             let value = mel_spectrogram(
-                &reference_audio,
+                reference_audio,
                 SVC_N_FFT,
                 SVC_NUM_MELS,
                 MODEL_SAMPLE_RATE as usize,
@@ -262,23 +337,8 @@ impl YingMusicSvc {
                 progress.as_deref_mut(),
             )
         })?;
-        stage!("write output");
-        time_stage("write output wav", || {
-            write_float_wav(output_path, &waveforms.output, MODEL_SAMPLE_RATE)
-        })?;
-        if let (Some(output_path), Some(waveform)) = (
-            first_vocoder_output_path,
-            waveforms.first_vocoder.as_deref(),
-        ) {
-            stage!("write first vocoder output");
-            time_stage("write first vocoder output wav", || {
-                write_float_wav(output_path, waveform, MODEL_SAMPLE_RATE)
-            })?;
-        }
-        print_timing("inference total", total_start.elapsed());
-        Ok(InferResult {
-            mel_video: waveforms.mel_video,
-        })
+        let f0 = source_f0.as_slice::<f32>().to_vec();
+        Ok((waveforms, f0))
     }
 
     fn whisper_content(&mut self, audio_16k: &[f32]) -> Result<Array> {
@@ -333,7 +393,7 @@ impl YingMusicSvc {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn diffuse_and_vocode_chunks<F: FnMut(Progress)>(
+    fn diffuse_and_vocode_chunks<F: FnMut(Progress) -> bool>(
         &mut self,
         prompt: &Array,
         cond: &Array,
@@ -390,12 +450,14 @@ impl YingMusicSvc {
                 progress.as_deref_mut(),
             )?;
             if let Some(chunk_mel_steps) = chunk_waveforms.mel_steps.as_deref() {
-                if let Some(cb) = progress.as_mut() {
-                    cb(Progress::ChunkStage {
+                if let Some(cb) = progress.as_mut()
+                    && !cb(Progress::ChunkStage {
                         name: "collect video mel",
                         chunk: chunk_index + 1,
                         total: total_chunks,
-                    });
+                    })
+                {
+                    return Err(Cancelled.into());
                 }
                 accumulate_video_mel(
                     video_values
@@ -413,12 +475,14 @@ impl YingMusicSvc {
                     is_last_chunk,
                 )?;
             }
-            if let Some(cb) = progress.as_mut() {
-                cb(Progress::ChunkStage {
+            if let Some(cb) = progress.as_mut()
+                && !cb(Progress::ChunkStage {
                     name: "stitch audio",
                     chunk: chunk_index + 1,
                     total: total_chunks,
-                });
+                })
+            {
+                return Err(Cancelled.into());
             }
             stitch_chunk(
                 &mut generated_output,
@@ -456,8 +520,9 @@ impl YingMusicSvc {
 
         if video_values.is_some()
             && let Some(cb) = progress.as_mut()
+            && !cb(Progress::Stage("assemble video mel"))
         {
-            cb(Progress::Stage("assemble video mel"));
+            return Err(Cancelled.into());
         }
         let mel_video = match (video_values, video_weights) {
             (Some(mut values), Some(weights)) => {
@@ -489,7 +554,7 @@ impl YingMusicSvc {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn diffuse_and_vocode_chunk<F: FnMut(Progress)>(
+    fn diffuse_and_vocode_chunk<F: FnMut(Progress) -> bool>(
         &mut self,
         prompt: &Array,
         cat_condition: &Array,
@@ -560,22 +625,26 @@ impl YingMusicSvc {
                 target.eval()?;
                 values.extend_from_slice(target.as_slice::<f32>());
             }
-            if let Some(cb) = progress.as_mut() {
-                cb(Progress::Diffusion {
+            if let Some(cb) = progress.as_mut()
+                && !cb(Progress::Diffusion {
                     done: chunk_index * params.diffusion_steps + step + 1,
                     total: total_chunks * params.diffusion_steps,
-                });
+                })
+            {
+                return Err(Cancelled.into());
             }
         }
 
         let vc_target = x.index((.., .., prompt_len..)).as_dtype(Dtype::Float32)?;
         let spec_a = vc_target.transpose_axes(&[0, 2, 1])?;
-        if let Some(cb) = progress.as_mut() {
-            cb(Progress::ChunkStage {
+        if let Some(cb) = progress.as_mut()
+            && !cb(Progress::ChunkStage {
                 name: "pupu vocoder",
                 chunk: chunk_index + 1,
                 total: total_chunks,
-            });
+            })
+        {
+            return Err(Cancelled.into());
         }
         let intermediate = self
             .pupu_vocoder
@@ -585,12 +654,14 @@ impl YingMusicSvc {
         let first_vocoder = params
             .keep_first_vocoder_output
             .then(|| intermediate.as_slice::<f32>().to_vec());
-        if let Some(cb) = progress.as_mut() {
-            cb(Progress::ChunkStage {
+        if let Some(cb) = progress.as_mut()
+            && !cb(Progress::ChunkStage {
                 name: "pc-nsf-hifigan",
                 chunk: chunk_index + 1,
                 total: total_chunks,
-            });
+            })
+        {
+            return Err(Cancelled.into());
         }
         let output = self.pc_nsf_hifigan.infer(&intermediate, f0)?;
         let output = output.as_slice::<f32>().to_vec();
@@ -675,6 +746,22 @@ fn accumulate_video_mel(
             }
         }
     }
+    Ok(())
+}
+
+fn validate_params(params: &InferParams) -> Result<()> {
+    ensure!(
+        params.diffusion_steps > 0,
+        "diffusion_steps must be positive"
+    );
+    ensure!(
+        params.input_gain_db.is_finite() && (-12.0..=3.0).contains(&params.input_gain_db),
+        "input_gain_db must be within -12 dB and +3 dB"
+    );
+    ensure!(
+        (params.input_gain_db * 2.0).fract() == 0.0,
+        "input_gain_db must use 0.5 dB steps"
+    );
     Ok(())
 }
 

@@ -7,7 +7,7 @@ use std::path::Path;
 
 const AAC_PRIMING_FRAMES: usize = 2_112;
 
-pub(crate) fn load_audio_mono(path: impl AsRef<Path>, target_sample_rate: u32) -> Result<Vec<f32>> {
+pub fn load_audio_mono(path: impl AsRef<Path>, target_sample_rate: u32) -> Result<Vec<f32>> {
     let path = path.as_ref();
     let decoded = oxiaudio_decode::decode_file(path)
         .with_context(|| format!("failed to decode audio {}", path.display()))?;
@@ -42,7 +42,7 @@ pub(crate) fn load_audio_mono(path: impl AsRef<Path>, target_sample_rate: u32) -
     resample_mono(&mono, decoded.sample_rate, target_sample_rate)
 }
 
-pub(crate) fn write_float_wav(
+pub fn write_float_wav(
     path: impl AsRef<Path>,
     samples: &[f32],
     sample_rate: u32,
@@ -62,7 +62,7 @@ pub(crate) fn write_float_wav(
     Ok(())
 }
 
-pub(crate) fn resample_mono(
+pub fn resample_mono(
     input: &[f32],
     source_sample_rate: u32,
     target_sample_rate: u32,
