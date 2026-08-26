@@ -24,6 +24,8 @@ struct Args {
     diffusion_steps: usize,
     #[arg(long, default_value_t = 14.0)]
     pitch_shift: f32,
+    #[arg(long, default_value_t = 0.0)]
+    pitch_fine_tune_cents: f32,
     #[arg(long, default_value_t = 0.9)]
     cfg_rate: f32,
     #[arg(long, default_value_t = -2.0)]
@@ -54,6 +56,7 @@ fn main() -> Result<()> {
         f0_estimator: F0Estimator::Rmvpe,
         diffusion_steps: args.diffusion_steps,
         pitch_shift: args.pitch_shift,
+        pitch_fine_tune_cents: args.pitch_fine_tune_cents,
         cfg_rate: args.cfg_rate,
         input_gain_db: args.input_gain_db,
         keep_first_vocoder_output: false,

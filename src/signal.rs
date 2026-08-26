@@ -37,7 +37,7 @@ pub(crate) fn shift_f0_forced(f0: &Array, semitones: f32) -> Result<Array> {
         .as_slice::<f32>()
         .iter()
         .map(|value| {
-            if semitones.abs() < 0.1 || *value <= 1.0 {
+            if semitones == 0.0 || *value <= 1.0 {
                 *value
             } else {
                 *value * factor
@@ -45,6 +45,24 @@ pub(crate) fn shift_f0_forced(f0: &Array, semitones: f32) -> Result<Array> {
         })
         .collect();
     Ok(Array::from_slice(&values, &shape))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::shift_f0_forced;
+    use mlx_rs::Array;
+
+    #[test]
+    fn shifts_one_cent() {
+        let f0 = Array::from_slice(&[440.0f32, 0.0], &[1, 2]);
+        let shifted = shift_f0_forced(&f0, 0.01).unwrap();
+        shifted.eval().unwrap();
+        let values = shifted.as_slice::<f32>();
+        let expected = 440.0 * 2.0f32.powf(0.01 / 12.0);
+
+        assert!((values[0] - expected).abs() < 0.0001);
+        assert_eq!(values[1], 0.0);
+    }
 }
 
 pub(crate) fn align_f0_frames(f0: &Array, target_len: i32) -> Result<Array> {

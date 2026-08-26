@@ -39,6 +39,7 @@ pub struct InferParams {
     pub f0_estimator: F0Estimator,
     pub diffusion_steps: usize,
     pub pitch_shift: f32,
+    pub pitch_fine_tune_cents: f32,
     pub cfg_rate: f32,
     pub input_gain_db: f32,
     pub keep_first_vocoder_output: bool,
@@ -290,7 +291,10 @@ impl YingMusicSvc {
                 .estimate(params.f0_estimator, &reference_audio_16k)
         })?;
         let shifted_source_f0 = time_stage("shift source f0", || {
-            let value = shift_f0_forced(&source_f0, params.pitch_shift)?;
+            let value = shift_f0_forced(
+                &source_f0,
+                params.pitch_shift + params.pitch_fine_tune_cents / 100.0,
+            )?;
             value.eval()?;
             Ok(value)
         })?;
@@ -753,6 +757,11 @@ fn validate_params(params: &InferParams) -> Result<()> {
     ensure!(
         params.diffusion_steps > 0,
         "diffusion_steps must be positive"
+    );
+    ensure!(
+        params.pitch_fine_tune_cents.is_finite()
+            && (-100.0..=100.0).contains(&params.pitch_fine_tune_cents),
+        "pitch_fine_tune_cents must be within -100 and +100 cents"
     );
     ensure!(
         params.input_gain_db.is_finite() && (-12.0..=3.0).contains(&params.input_gain_db),
